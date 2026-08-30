@@ -61,7 +61,8 @@ def check_config(config):
         problems += 1
     for camera in config.enabled_cameras:
         kind = "network" if camera.is_network_source else "local device"
-        state, ok = probe_camera(camera.source, camera.backend)
+        state, ok = probe_camera(camera.source, camera.backend,
+                                 camera.width, camera.height)
         if not ok:
             problems += 1
         print("  [{}] camera {:<8} {:<28} {}, {}".format(

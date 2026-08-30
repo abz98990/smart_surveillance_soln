@@ -20,16 +20,16 @@ CONTENTS
 ==============================================================================
 
   Configuration and entry point
-    run.py                                         226 lines
-    config.yaml                                     93 lines
+    run.py                                         227 lines
+    config.yaml                                    120 lines
     requirements.txt                                17 lines
     .env.example                                    16 lines
 
   Package: configuration and detection
     surveillance/__init__.py                         4 lines
-    surveillance/config.py                         220 lines
+    surveillance/config.py                         227 lines
     surveillance/detectors.py                      127 lines
-    surveillance/capture.py                        107 lines
+    surveillance/capture.py                        154 lines
 
   Package: behavioural analytics and alerting
     surveillance/analytics.py                      208 lines
@@ -42,7 +42,7 @@ CONTENTS
     surveillance/storage.py                        172 lines
     surveillance/geometry.py                        33 lines
     surveillance/render.py                          96 lines
-    surveillance/pipeline.py                       234 lines
+    surveillance/pipeline.py                       235 lines
 
   Package: web dashboard
     surveillance/web/__init__.py                     6 lines
@@ -59,7 +59,7 @@ CONTENTS
     tests/test_alerts.py                           211 lines
     tests/test_detectors.py                         74 lines
     tests/test_storage.py                          130 lines
-    tests/test_config.py                           162 lines
+    tests/test_config.py                           182 lines
     tests/test_web.py                              204 lines
 
   Evaluation and provenance tools
@@ -67,11 +67,11 @@ CONTENTS
     tools/inspect_models.py                        187 lines
     tools/summarise_runs.py                        214 lines
 
-  34 files, 4085 lines total
+  34 files, 4188 lines total
 
 ==============================================================================
 FILE: run.py
-226 lines
+227 lines
 ==============================================================================
 
 #!/usr/bin/env python3
@@ -137,7 +137,8 @@ def check_config(config):
         problems += 1
     for camera in config.enabled_cameras:
         kind = "network" if camera.is_network_source else "local device"
-        state, ok = probe_camera(camera.source, camera.backend)
+        state, ok = probe_camera(camera.source, camera.backend,
+                                 camera.width, camera.height)
         if not ok:
             problems += 1
         print("  [{}] camera {:<8} {:<28} {}, {}".format(
@@ -303,26 +304,53 @@ if __name__ == "__main__":
 
 ==============================================================================
 FILE: config.yaml
-93 lines
+120 lines
 ==============================================================================
 
 # Operator settings. Secrets go in .env, never here.
 
+# Before first run on a new machine:  python run.py --cameras
+# It lists which device index answers, on which backend, at what resolution,
+# and writes a sample frame per index into camera-scan/ so you can tell the
+# built-in camera from the USB one. Enable the index you actually want below.
 cameras:
   - id: cam-01
-    name: Primary USB camera
-    source: 0                # int = USB device index, URL = network stream
+    name: Built-in camera
+    source: 0                # int = device index, URL = network stream
     enabled: true
+    # A ceiling, not a promise. Three detectors run in sequence, which measures
+    # ~1.9 fps on a four-core CPU, so surplus frames are dropped rather than
+    # queued and the system simply processes fewer. Lower it only to save power.
     process_fps: 10
-    # Run 'python run.py --cameras' to see which index is which. On Windows,
-    # set backend: dshow if an index opens but never delivers a frame.
-    backend: ""
+    # Windows only. The default Media Foundation backend opens many UVC cameras
+    # and then fails every read with 0x800706BE; DirectShow works where it does
+    # not. Leave empty on Linux, where v4l2 is the working default.
+    backend: dshow
+    # DirectShow negotiates 640x480 whatever the camera can do, and a handgun is
+    # a small object in frame, so ask for more. 0 accepts the backend default.
+    width: 1280
+    height: 720
 
+  # The USB camera is usually index 1 on a laptop, but confirm it with
+  # --cameras rather than assuming: swap 'enabled' between the two once you
+  # know which is which.
   - id: cam-02
+    name: USB camera
+    source: 1
+    enabled: false
+    process_fps: 10
+    backend: dshow
+    width: 1280
+    height: 720
+
+  - id: cam-03
     name: Wi-Fi camera (east corridor)
     source: "rtsp://192.168.1.50:554/stream1"
     enabled: false
     process_fps: 6
+    backend: ""              # network streams do not use a platform backend
+    width: 0
+    height: 0
 
 detectors:
   - id: person
@@ -457,7 +485,7 @@ __version__ = "1.0.0"
 
 ==============================================================================
 FILE: surveillance/config.py
-220 lines
+227 lines
 ==============================================================================
 
 """Settings from config.yaml, secrets from the environment."""
@@ -483,6 +511,10 @@ class CameraConfig:
     # "" lets OpenCV choose. On Windows, "dshow" is the usual escape when the
     # default Media Foundation backend opens a camera but cannot read from it.
     backend: str = ""
+    # 0 accepts whatever the backend negotiates, which for DirectShow is 640x480
+    # however capable the camera is.
+    width: int = 0
+    height: int = 0
 
     @property
     def is_network_source(self):
@@ -642,6 +674,9 @@ def load_config(path=None, load_env=True):
             source=c.get("source", 0),
             enabled=bool(c.get("enabled", True)),
             process_fps=float(c.get("process_fps", 10.0)),
+            backend=str(c.get("backend", "") or ""),
+            width=int(c.get("width", 0) or 0),
+            height=int(c.get("height", 0) or 0),
         )
         for c in raw.get("cameras", [])
     )
@@ -816,7 +851,7 @@ class DetectorBundle:
 
 ==============================================================================
 FILE: surveillance/capture.py
-107 lines
+154 lines
 ==============================================================================
 
 """Opening a camera, and finding out which one actually works.
@@ -829,22 +864,32 @@ same reason.
 BACKENDS = ("msmf", "dshow", "v4l2", "any")
 
 
-def open_capture(source, backend=""):
-    """Open a capture, optionally forcing a backend.
+def open_capture(source, backend="", width=0, height=0):
+    """Open a capture, optionally forcing a backend and a capture resolution.
 
     On Windows the default Media Foundation backend will open some UVC cameras
     and then fail on the first read with 0x800706BE. DirectShow usually works
     where that happens, so the backend is configurable per camera.
+
+    DirectShow also negotiates 640x480 by default whatever the camera can do,
+    which throws away the resolution a small object like a handgun needs, so the
+    frame size is requested explicitly when configured.
     """
     import cv2
 
     apis = {"msmf": cv2.CAP_MSMF, "dshow": cv2.CAP_DSHOW,
             "v4l2": cv2.CAP_V4L2, "any": cv2.CAP_ANY}
     api = apis.get(str(backend).lower().strip())
-    return cv2.VideoCapture(source) if api is None else cv2.VideoCapture(source, api)
+    capture = (cv2.VideoCapture(source) if api is None
+               else cv2.VideoCapture(source, api))
+
+    if width and height and capture.isOpened():
+        capture.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+    return capture
 
 
-def probe(source, backend=""):
+def probe(source, backend="", width=0, height=0):
     """Can we actually pull a frame from this source? Returns (note, ok)."""
     try:
         import cv2  # noqa: F401
@@ -853,7 +898,7 @@ def probe(source, backend=""):
 
     capture = None
     try:
-        capture = open_capture(source, backend)
+        capture = open_capture(source, backend, width, height)
         if not capture.isOpened():
             return "cannot open", False
         ok, frame = capture.read()
@@ -873,21 +918,36 @@ def probe(source, backend=""):
             capture.release()
 
 
-def scan(limit=5):
-    """Report which device indices and backends deliver a frame."""
+def _largest_frame(capture, cv2):
+    """Ask for more than the camera can give; it settles on its own maximum."""
+    capture.set(cv2.CAP_PROP_FRAME_WIDTH, 4096)
+    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 2160)
+    ok, frame = capture.read()
+    return frame if ok and frame is not None else None
+
+
+def scan(limit=5, out_dir=None):
+    """Report which device indices and backends deliver a frame.
+
+    Writes one sample image per working index, because on a machine with more
+    than one camera the numbers alone do not say which is which.
+    """
     try:
         import cv2
     except ImportError:
         print("OpenCV is not installed; pip install -r requirements.txt first.")
         return 1
 
+    from pathlib import Path
+
+    out_dir = Path(out_dir) if out_dir else Path.cwd() / "camera-scan"
     candidates = [("default", None), ("msmf", cv2.CAP_MSMF), ("dshow", cv2.CAP_DSHOW)]
 
     print("Scanning device indices 0-{}. A camera already held by another "
           "application will not appear.\n".format(limit - 1))
-    found = 0
+    found, saved = 0, []
     for index in range(limit):
-        rows = []
+        rows, best = [], None
         for name, api in candidates:
             capture = None
             try:
@@ -900,18 +960,34 @@ def scan(limit=5):
                     rows.append("{:<8} opens, no frame".format(name))
                     continue
                 height, width = frame.shape[:2]
-                blank = "  (blank - placeholder device?)" if int(frame.max()) <= 2 else ""
-                rows.append("{:<8} {}x{}{}".format(name, width, height, blank))
+                note = ""
+                if int(frame.max()) <= 2:
+                    note = "  (blank - placeholder device?)"
+                else:
+                    bigger = _largest_frame(capture, cv2)
+                    if bigger is not None:
+                        big_h, big_w = bigger.shape[:2]
+                        if (big_w, big_h) != (width, height):
+                            note = "  (up to {}x{})".format(big_w, big_h)
+                        if best is None:
+                            best = (name, bigger)
+                rows.append("{:<8} {}x{}{}".format(name, width, height, note))
             except Exception as exc:
                 rows.append("{:<8} error: {}".format(name, exc))
             finally:
                 if capture is not None:
                     capture.release()
+
         if rows:
             found += 1
             print("  index {}:".format(index))
             for row in rows:
                 print("      " + row)
+            if best is not None:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                path = out_dir / "index{}-{}.jpg".format(index, best[0])
+                if cv2.imwrite(str(path), best[1]):
+                    saved.append(path)
 
     if not found:
         print("  no capture device responded on any index.")
@@ -921,9 +997,15 @@ def scan(limit=5):
         print("  Settings > Privacy & security > Camera allows desktop apps.")
         return 1
 
+    if saved:
+        print("\nSample frames, so you can see which index is which camera:")
+        for path in saved:
+            print("   ", path)
+
     print()
     print("Put the working index in config.yaml as 'source'. If an index opens")
-    print("but delivers no frame, add 'backend: dshow' to that camera.")
+    print("but delivers no frame, add 'backend: dshow' to that camera, and set")
+    print("width/height if you want more than the backend negotiates by default.")
     return 0
 
 
@@ -1788,7 +1870,7 @@ def encode_jpeg(frame, quality=75):
 
 ==============================================================================
 FILE: surveillance/pipeline.py
-234 lines
+235 lines
 ==============================================================================
 
 """One capture-and-analyse thread per camera, plus the service that owns them."""
@@ -1870,7 +1952,8 @@ class CameraWorker(threading.Thread):
     def _open(self):
         from surveillance.capture import open_capture
 
-        capture = open_capture(self.camera.source, self.camera.backend)
+        capture = open_capture(self.camera.source, self.camera.backend,
+                               self.camera.width, self.camera.height)
         if not capture.isOpened():
             capture.release()
             return None
@@ -3332,7 +3415,7 @@ if __name__ == "__main__":
 
 ==============================================================================
 FILE: tests/test_config.py
-162 lines
+182 lines
 ==============================================================================
 
 """Config loading, and the guarantee that no secret lives in a file."""
@@ -3391,6 +3474,26 @@ class ShippedConfigTests(unittest.TestCase):
     def test_a_network_camera_is_recognised_as_one(self):
         network = [c for c in self.config.cameras if c.is_network_source]
         self.assertTrue(network, "config should demonstrate a Wi-Fi/RTSP source")
+
+    def test_every_camera_key_in_the_file_reaches_the_loaded_config(self):
+        """A key the loader forgets is worse than one that errors: the operator
+        sets backend or width, nothing complains, and nothing changes."""
+        raw = yaml.safe_load(
+            (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
+        by_id = {c.id: c for c in self.config.cameras}
+
+        for entry in raw["cameras"]:
+            camera = by_id[str(entry["id"])]
+            for key, value in entry.items():
+                if key in ("id", "name", "enabled"):
+                    continue
+                loaded = getattr(camera, key, "<missing>")
+                if key == "process_fps":
+                    value, loaded = float(value), float(loaded)
+                self.assertEqual(
+                    loaded, value,
+                    "camera {}: config.yaml sets {}={!r} but the loaded value "
+                    "is {!r}".format(entry["id"], key, value, loaded))
 
 
 class SecretHygieneTests(unittest.TestCase):

@@ -1,20 +1,47 @@
 # Operator settings. Secrets go in .env, never here.
 
+# Before first run on a new machine:  python run.py --cameras
+# It lists which device index answers, on which backend, at what resolution,
+# and writes a sample frame per index into camera-scan/ so you can tell the
+# built-in camera from the USB one. Enable the index you actually want below.
 cameras:
   - id: cam-01
-    name: Primary USB camera
-    source: 0                # int = USB device index, URL = network stream
+    name: Built-in camera
+    source: 0                # int = device index, URL = network stream
     enabled: true
+    # A ceiling, not a promise. Three detectors run in sequence, which measures
+    # ~1.9 fps on a four-core CPU, so surplus frames are dropped rather than
+    # queued and the system simply processes fewer. Lower it only to save power.
     process_fps: 10
-    # Run 'python run.py --cameras' to see which index is which. On Windows,
-    # set backend: dshow if an index opens but never delivers a frame.
-    backend: ""
+    # Windows only. The default Media Foundation backend opens many UVC cameras
+    # and then fails every read with 0x800706BE; DirectShow works where it does
+    # not. Leave empty on Linux, where v4l2 is the working default.
+    backend: dshow
+    # DirectShow negotiates 640x480 whatever the camera can do, and a handgun is
+    # a small object in frame, so ask for more. 0 accepts the backend default.
+    width: 1280
+    height: 720
 
+  # The USB camera is usually index 1 on a laptop, but confirm it with
+  # --cameras rather than assuming: swap 'enabled' between the two once you
+  # know which is which.
   - id: cam-02
+    name: USB camera
+    source: 1
+    enabled: false
+    process_fps: 10
+    backend: dshow
+    width: 1280
+    height: 720
+
+  - id: cam-03
     name: Wi-Fi camera (east corridor)
     source: "rtsp://192.168.1.50:554/stream1"
     enabled: false
     process_fps: 6
+    backend: ""              # network streams do not use a platform backend
+    width: 0
+    height: 0
 
 detectors:
   - id: person

@@ -55,6 +55,26 @@ class ShippedConfigTests(unittest.TestCase):
         network = [c for c in self.config.cameras if c.is_network_source]
         self.assertTrue(network, "config should demonstrate a Wi-Fi/RTSP source")
 
+    def test_every_camera_key_in_the_file_reaches_the_loaded_config(self):
+        """A key the loader forgets is worse than one that errors: the operator
+        sets backend or width, nothing complains, and nothing changes."""
+        raw = yaml.safe_load(
+            (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
+        by_id = {c.id: c for c in self.config.cameras}
+
+        for entry in raw["cameras"]:
+            camera = by_id[str(entry["id"])]
+            for key, value in entry.items():
+                if key in ("id", "name", "enabled"):
+                    continue
+                loaded = getattr(camera, key, "<missing>")
+                if key == "process_fps":
+                    value, loaded = float(value), float(loaded)
+                self.assertEqual(
+                    loaded, value,
+                    "camera {}: config.yaml sets {}={!r} but the loaded value "
+                    "is {!r}".format(entry["id"], key, value, loaded))
+
 
 class SecretHygieneTests(unittest.TestCase):
     def test_config_yaml_declares_no_credential_keys(self):

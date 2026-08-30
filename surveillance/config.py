@@ -21,6 +21,10 @@ class CameraConfig:
     # "" lets OpenCV choose. On Windows, "dshow" is the usual escape when the
     # default Media Foundation backend opens a camera but cannot read from it.
     backend: str = ""
+    # 0 accepts whatever the backend negotiates, which for DirectShow is 640x480
+    # however capable the camera is.
+    width: int = 0
+    height: int = 0
 
     @property
     def is_network_source(self):
@@ -180,6 +184,9 @@ def load_config(path=None, load_env=True):
             source=c.get("source", 0),
             enabled=bool(c.get("enabled", True)),
             process_fps=float(c.get("process_fps", 10.0)),
+            backend=str(c.get("backend", "") or ""),
+            width=int(c.get("width", 0) or 0),
+            height=int(c.get("height", 0) or 0),
         )
         for c in raw.get("cameras", [])
     )

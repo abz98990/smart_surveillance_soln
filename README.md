@@ -44,11 +44,29 @@ returns black frames. To see what is actually attached:
 python run.py --cameras
 ```
 
-Put the index that returns a real frame in `config.yaml` as `source`. If an
-index opens but never delivers a frame — the symptom is
+It writes one sample frame per working index into `camera-scan/`, so you can
+see which index is the camera you meant. Put that index in `config.yaml` as
+`source`.
+
+If an index opens but never delivers a frame — the symptom is
 `grabFrame ... Error: -2147023169` repeating in the log — add `backend: dshow`
 to that camera; the default Media Foundation backend is unreliable with some
-UVC devices. Then:
+UVC devices.
+
+DirectShow negotiates 640×480 regardless of what the camera can do, which is
+poor for detecting something as small as a handgun. `--cameras` reports the
+maximum each device offers; request it explicitly:
+
+```yaml
+cameras:
+  - id: cam-01
+    source: 1
+    backend: dshow
+    width: 1920
+    height: 1080
+```
+
+Then:
 
 ```bash
 python run.py

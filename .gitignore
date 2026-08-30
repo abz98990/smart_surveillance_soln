@@ -25,3 +25,6 @@ imgs/
 
 # Demo clips generated for machines with no webcam
 data/*.mp4
+
+# Sample frames from run.py --cameras may show identifiable people
+camera-scan/
