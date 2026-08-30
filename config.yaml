@@ -6,6 +6,9 @@ cameras:
     source: 0                # int = USB device index, URL = network stream
     enabled: true
     process_fps: 10
+    # Run 'python run.py --cameras' to see which index is which. On Windows,
+    # set backend: dshow if an index opens but never delivers a frame.
+    backend: ""
 
   - id: cam-02
     name: Wi-Fi camera (east corridor)

@@ -18,6 +18,9 @@ class CameraConfig:
     source: object = 0
     enabled: bool = True
     process_fps: float = 10.0
+    # "" lets OpenCV choose. On Windows, "dshow" is the usual escape when the
+    # default Media Foundation backend opens a camera but cannot read from it.
+    backend: str = ""
 
     @property
     def is_network_source(self):

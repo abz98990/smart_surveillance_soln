@@ -30,8 +30,25 @@ pip install -r requirements.txt
 python run.py --check
 ```
 
-`--check` validates `config.yaml`, confirms every model file is present, and
-reports whether email alerting is configured. Then:
+`--check` validates `config.yaml`, confirms every model file is present, probes
+each configured camera for a frame, and reports whether email alerting is
+configured.
+
+### Picking the right camera
+
+On a machine with more than one camera, device index 0 is not necessarily the
+one you want, and Windows ships a virtual camera that opens successfully and
+returns black frames. To see what is actually attached:
+
+```bash
+python run.py --cameras
+```
+
+Put the index that returns a real frame in `config.yaml` as `source`. If an
+index opens but never delivers a frame — the symptom is
+`grabFrame ... Error: -2147023169` repeating in the log — add `backend: dshow`
+to that camera; the default Media Foundation backend is unreliable with some
+UVC devices. Then:
 
 ```bash
 python run.py

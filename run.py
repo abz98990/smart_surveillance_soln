@@ -5,6 +5,7 @@
     python run.py --display       # also open a local OpenCV window
     python run.py --headless      # detection and alerting only, no web server
     python run.py --check         # verify configuration and weights, then exit
+    python run.py --cameras       # list which camera indices deliver a frame
 """
 
 import argparse
@@ -17,6 +18,7 @@ from pathlib import Path
 try:
     from surveillance.alerts import AlertManager
     from surveillance.channels import build_channels
+    from surveillance.capture import probe as probe_camera, scan as scan_cameras
     from surveillance.config import PROJECT_ROOT, load_config
     from surveillance.storage import EventStore
 except ImportError as missing:
@@ -43,6 +45,8 @@ def parse_args(argv=None):
                         help="open a local OpenCV window showing every camera")
     parser.add_argument("--check", action="store_true",
                         help="validate configuration and model files, then exit")
+    parser.add_argument("--cameras", action="store_true",
+                        help="list which device indices deliver a frame, then exit")
     parser.add_argument("--log-level", default="INFO",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return parser.parse_args(argv)
@@ -57,7 +61,11 @@ def check_config(config):
         problems += 1
     for camera in config.enabled_cameras:
         kind = "network" if camera.is_network_source else "local device"
-        print("  [ok] camera {:<8} {:<28} {}".format(camera.id, str(camera.source), kind))
+        state, ok = probe_camera(camera.source, camera.backend)
+        if not ok:
+            problems += 1
+        print("  [{}] camera {:<8} {:<28} {}, {}".format(
+            "ok" if ok else "! ", camera.id, str(camera.source), kind, state))
 
     if not config.enabled_detectors:
         print("  [!] no detectors enabled in config.yaml")
@@ -148,6 +156,9 @@ def main(argv=None):
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+
+    if args.cameras:
+        return scan_cameras()
 
     config = load_config(args.config)
 

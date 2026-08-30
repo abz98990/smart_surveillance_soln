@@ -26,6 +26,7 @@ FILES = [
         "surveillance/__init__.py",
         "surveillance/config.py",
         "surveillance/detectors.py",
+        "surveillance/capture.py",
     ]),
     ("Package: behavioural analytics and alerting", [
         "surveillance/analytics.py",

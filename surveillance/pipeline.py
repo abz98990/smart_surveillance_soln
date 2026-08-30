@@ -75,9 +75,9 @@ class CameraWorker(threading.Thread):
         self._stop.set()
 
     def _open(self):
-        import cv2
+        from surveillance.capture import open_capture
 
-        capture = cv2.VideoCapture(self.camera.source)
+        capture = open_capture(self.camera.source, self.camera.backend)
         if not capture.isOpened():
             capture.release()
             return None
