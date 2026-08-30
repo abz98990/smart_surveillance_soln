@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="900" viewBox="0 0 1360 900" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+<defs>
+<marker id="open" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M1,1 L11,6 L1,11" fill="none" stroke="#3E4C59" stroke-width="1.6"/></marker>
+<marker id="filled" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse"><path d="M1,1 L11,6 L1,11 Z" fill="#3E4C59"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#FFFFFF"/>
+<text x="680.0" y="34" font-size="22" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">YOLO11n against YOLO12n — identical data, epochs, batch and seed</text>
+<polyline points="170,690 1310,690" fill="none" stroke="#3E4C59" stroke-width="2" stroke-linejoin="round"/>
+<polyline points="170,690.0 1310,690.0" fill="none" stroke="#E2E7EC" stroke-width="1" stroke-linejoin="round"/>
+<text x="152" y="690.0" font-size="18" fill="#7B8794" text-anchor="end" dominant-baseline="central">0.0</text>
+<polyline points="170,594.0 1310,594.0" fill="none" stroke="#E2E7EC" stroke-width="1" stroke-linejoin="round"/>
+<text x="152" y="594.0" font-size="18" fill="#7B8794" text-anchor="end" dominant-baseline="central">0.2</text>
+<polyline points="170,498.0 1310,498.0" fill="none" stroke="#E2E7EC" stroke-width="1" stroke-linejoin="round"/>
+<text x="152" y="498.0" font-size="18" fill="#7B8794" text-anchor="end" dominant-baseline="central">0.4</text>
+<polyline points="170,402.0 1310,402.0" fill="none" stroke="#E2E7EC" stroke-width="1" stroke-linejoin="round"/>
+<text x="152" y="402.0" font-size="18" fill="#7B8794" text-anchor="end" dominant-baseline="central">0.6</text>
+<polyline points="170,306.0 1310,306.0" fill="none" stroke="#E2E7EC" stroke-width="1" stroke-linejoin="round"/>
+<text x="152" y="306.0" font-size="18" fill="#7B8794" text-anchor="end" dominant-baseline="central">0.8</text>
+<polyline points="170,210.0 1310,210.0" fill="none" stroke="#E2E7EC" stroke-width="1" stroke-linejoin="round"/>
+<text x="152" y="210.0" font-size="18" fill="#7B8794" text-anchor="end" dominant-baseline="central">1.0</text>
+<text x="80" y="450.0" font-size="18" fill="#7B8794" text-anchor="middle" dominant-baseline="central">score</text>
+<rect x="215.0" y="470.016" width="78" height="219.98399999999998" rx="0" fill="#CFE3F5" stroke="#3E4C59" stroke-width="2"/>
+<text x="254" y="448.016" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">0.458</text>
+<rect x="307.0" y="483.36" width="78" height="206.64" rx="0" fill="#FBE7D2" stroke="#3E4C59" stroke-width="2"/>
+<text x="346" y="461.36" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">0.430</text>
+<text x="300" y="724" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">Fire — mAP@50</text>
+<text x="300" y="752" font-size="17" fill="#7B8794" text-anchor="middle" dominant-baseline="central">ahead: yolo11n</text>
+<rect x="490.0" y="594.24" width="78" height="95.75999999999999" rx="0" fill="#CFE3F5" stroke="#3E4C59" stroke-width="2"/>
+<text x="529" y="572.24" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">0.200</text>
+<rect x="582.0" y="604.944" width="78" height="85.05600000000004" rx="0" fill="#FBE7D2" stroke="#3E4C59" stroke-width="2"/>
+<text x="621" y="582.944" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">0.177</text>
+<text x="575" y="724" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">Fire — mAP@50-95</text>
+<text x="575" y="752" font-size="17" fill="#7B8794" text-anchor="middle" dominant-baseline="central">ahead: yolo11n</text>
+<rect x="765.0" y="288.72" width="78" height="401.28" rx="0" fill="#CFE3F5" stroke="#3E4C59" stroke-width="2"/>
+<text x="804" y="266.72" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">0.836</text>
+<rect x="857.0" y="285.84000000000003" width="78" height="404.15999999999997" rx="0" fill="#FBE7D2" stroke="#3E4C59" stroke-width="2"/>
+<text x="896" y="263.84000000000003" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">0.842</text>
+<text x="850" y="724" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">Handgun — mAP@50</text>
+<text x="850" y="752" font-size="17" fill="#7B8794" text-anchor="middle" dominant-baseline="central">ahead: yolo12n</text>
+<rect x="1040.0" y="349.056" width="78" height="340.944" rx="0" fill="#CFE3F5" stroke="#3E4C59" stroke-width="2"/>
+<text x="1079" y="327.056" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">0.710</text>
+<rect x="1132.0" y="356.016" width="78" height="333.984" rx="0" fill="#FBE7D2" stroke="#3E4C59" stroke-width="2"/>
+<text x="1171" y="334.016" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">0.696</text>
+<text x="1125" y="724" font-size="19" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">Handgun — mAP@50-95</text>
+<text x="1125" y="752" font-size="17" fill="#7B8794" text-anchor="middle" dominant-baseline="central">ahead: yolo11n</text>
+<rect x="520" y="800" width="30" height="22" rx="0" fill="#CFE3F5" stroke="#3E4C59" stroke-width="2"/>
+<text x="562" y="811" font-size="19" fill="#1F2933" text-anchor="start" dominant-baseline="central">yolo11n</text>
+<rect x="700" y="800" width="30" height="22" rx="0" fill="#FBE7D2" stroke="#3E4C59" stroke-width="2"/>
+<text x="742" y="811" font-size="19" fill="#1F2933" text-anchor="start" dominant-baseline="central">yolo12n</text>
+<text x="680" y="862" font-size="17" fill="#7B8794" text-anchor="middle" dominant-baseline="central">YOLO12n leads only on handgun mAP@50; YOLO11n leads both mAP@50-95 columns.</text>
+</svg>

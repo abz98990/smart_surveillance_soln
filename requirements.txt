@@ -1,4 +1,9 @@
-# Tested on Python 3.9-3.12. Everything here is actually imported.
+# Python 3.9-3.13. Not 3.14: PyTorch has no wheel for it yet, so the
+# ultralytics install fails. Everything listed here is actually imported.
+#
+# On a machine with no NVIDIA card, install the CPU build of torch first and
+# save about 2 GB of unused CUDA libraries:
+#   pip install --extra-index-url https://download.pytorch.org/whl/cpu torch torchvision
 
 ultralytics>=8.3.0,<9      # pulls in torch, torchvision, pillow
 opencv-python>=4.8.0

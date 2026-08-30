@@ -14,10 +14,19 @@ import sys
 import time
 from pathlib import Path
 
-from surveillance.alerts import AlertManager
-from surveillance.channels import build_channels
-from surveillance.config import PROJECT_ROOT, load_config
-from surveillance.storage import EventStore
+try:
+    from surveillance.alerts import AlertManager
+    from surveillance.channels import build_channels
+    from surveillance.config import PROJECT_ROOT, load_config
+    from surveillance.storage import EventStore
+except ImportError as missing:
+    # A traceback here helps nobody: the answer is always the same.
+    sys.exit(
+        "Cannot start: {}\n\n"
+        "  1. python -m venv .venv && .venv\\Scripts\\activate\n"
+        "  2. pip install -r requirements.txt\n\n"
+        "Needs Python 3.9-3.13; PyTorch has no 3.14 build yet.".format(missing)
+    )
 
 # surveillance.pipeline is imported inside main(): it pulls in OpenCV, and
 # --check needs to work on a fresh clone before that is installed.

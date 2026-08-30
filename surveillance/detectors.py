@@ -65,9 +65,13 @@ class DetectorBundle:
         # Imported here so the rest of the package works without PyTorch.
         from ultralytics import YOLO
 
+        from surveillance.config import PROJECT_ROOT
+
         for cfg in self.configs:
             log.info("loading detector %s from %s", cfg.id, cfg.weights)
-            self._models[cfg.id] = YOLO(cfg.weights)
+            # Resolved against the project, not the working directory, so the
+            # system starts from anywhere - the same path --check validates.
+            self._models[cfg.id] = YOLO(str(PROJECT_ROOT / cfg.weights))
         self._loaded = True
 
     def class_names(self, detector_id):

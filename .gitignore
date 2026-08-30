@@ -22,3 +22,6 @@ imgs/
 # IDE
 .idea/workspace.xml
 .idea/shelf/
+
+# Demo clips generated for machines with no webcam
+data/*.mp4

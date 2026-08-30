@@ -1,0 +1,34 @@
+[
+  {
+    "stage": "person",
+    "mean_ms": 159.91,
+    "median_ms": 131.56,
+    "p95_ms": 352.26,
+    "max_fps": 6.3,
+    "iterations": 40
+  },
+  {
+    "stage": "weapon",
+    "mean_ms": 172.57,
+    "median_ms": 143.98,
+    "p95_ms": 297.74,
+    "max_fps": 5.8,
+    "iterations": 40
+  },
+  {
+    "stage": "fire",
+    "mean_ms": 196.4,
+    "median_ms": 133.18,
+    "p95_ms": 695.91,
+    "max_fps": 5.1,
+    "iterations": 40
+  },
+  {
+    "stage": "END-TO-END",
+    "mean_ms": 528.91,
+    "median_ms": 462.78,
+    "p95_ms": 1023.62,
+    "max_fps": 1.9,
+    "iterations": 40
+  }
+]

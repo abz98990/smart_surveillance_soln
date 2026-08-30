@@ -1,0 +1,4228 @@
+==============================================================================
+SMART SURVEILLANCE SYSTEM - ARTEFACT SOURCE CODE
+==============================================================================
+
+MSc Computer Science Project (7COM1040)
+Ahmed Raza, student 24178662
+Supervisor: Mr Imran Khan
+Generated: 2026-08-30
+
+This file is the complete source of the developed artefact, submitted as
+a single .txt as the assignment requires. Model weight files (.pt) and
+the training run artefacts are binary and are supplied separately.
+
+To run the system: install requirements.txt, then 'python run.py --check'
+to validate the configuration, then 'python run.py' for the dashboard.
+To run the tests: python -m unittest discover -s tests -t .
+
+==============================================================================
+CONTENTS
+==============================================================================
+
+  Configuration and entry point
+    run.py                                         215 lines
+    config.yaml                                     90 lines
+    requirements.txt                                17 lines
+    .env.example                                    16 lines
+
+  Package: configuration and detection
+    surveillance/__init__.py                         4 lines
+    surveillance/config.py                         217 lines
+    surveillance/detectors.py                      127 lines
+
+  Package: behavioural analytics and alerting
+    surveillance/analytics.py                      208 lines
+    surveillance/alerts.py                         165 lines
+    surveillance/channels/__init__.py               18 lines
+    surveillance/channels/desktop.py                37 lines
+    surveillance/channels/email.py                  82 lines
+
+  Package: persistence, rendering and the capture pipeline
+    surveillance/storage.py                        172 lines
+    surveillance/geometry.py                        33 lines
+    surveillance/render.py                          96 lines
+    surveillance/pipeline.py                       234 lines
+
+  Package: web dashboard
+    surveillance/web/__init__.py                     6 lines
+    surveillance/web/app.py                        174 lines
+    surveillance/web/templates/base.html            36 lines
+    surveillance/web/templates/dashboard.html       98 lines
+    surveillance/web/templates/events.html          85 lines
+    surveillance/web/templates/settings.html        91 lines
+    surveillance/web/static/dashboard.css          186 lines
+
+  Tests
+    tests/__init__.py                               10 lines
+    tests/test_analytics.py                        131 lines
+    tests/test_alerts.py                           211 lines
+    tests/test_detectors.py                         74 lines
+    tests/test_storage.py                          130 lines
+    tests/test_config.py                           162 lines
+    tests/test_web.py                              204 lines
+
+  Evaluation and provenance tools
+    tools/evaluate.py                              231 lines
+    tools/inspect_models.py                        187 lines
+    tools/summarise_runs.py                        214 lines
+
+  33 files, 3961 lines total
+
+==============================================================================
+FILE: run.py
+215 lines
+==============================================================================
+
+#!/usr/bin/env python3
+"""Smart Surveillance System - single entry point.
+
+    python run.py                 # detection + dashboard on http://127.0.0.1:8000
+    python run.py --display       # also open a local OpenCV window
+    python run.py --headless      # detection and alerting only, no web server
+    python run.py --check         # verify configuration and weights, then exit
+"""
+
+import argparse
+import logging
+import signal
+import sys
+import time
+from pathlib import Path
+
+try:
+    from surveillance.alerts import AlertManager
+    from surveillance.channels import build_channels
+    from surveillance.config import PROJECT_ROOT, load_config
+    from surveillance.storage import EventStore
+except ImportError as missing:
+    # A traceback here helps nobody: the answer is always the same.
+    sys.exit(
+        "Cannot start: {}\n\n"
+        "  1. python -m venv .venv && .venv\\Scripts\\activate\n"
+        "  2. pip install -r requirements.txt\n\n"
+        "Needs Python 3.9-3.13; PyTorch has no 3.14 build yet.".format(missing)
+    )
+
+# surveillance.pipeline is imported inside main(): it pulls in OpenCV, and
+# --check needs to work on a fresh clone before that is installed.
+
+log = logging.getLogger("surveillance")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Smart Surveillance System")
+    parser.add_argument("--config", default=None, help="path to config.yaml")
+    parser.add_argument("--headless", action="store_true",
+                        help="run detection and alerting without the dashboard")
+    parser.add_argument("--display", action="store_true",
+                        help="open a local OpenCV window showing every camera")
+    parser.add_argument("--check", action="store_true",
+                        help="validate configuration and model files, then exit")
+    parser.add_argument("--log-level", default="INFO",
+                        choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    return parser.parse_args(argv)
+
+
+def check_config(config):
+    """Report anything that would stop a clean start. Returns a problem count."""
+    problems = 0
+
+    if not config.enabled_cameras:
+        print("  [!] no cameras enabled in config.yaml")
+        problems += 1
+    for camera in config.enabled_cameras:
+        kind = "network" if camera.is_network_source else "local device"
+        print("  [ok] camera {:<8} {:<28} {}".format(camera.id, str(camera.source), kind))
+
+    if not config.enabled_detectors:
+        print("  [!] no detectors enabled in config.yaml")
+        problems += 1
+    for detector in config.enabled_detectors:
+        path = PROJECT_ROOT / detector.weights
+        if path.exists():
+            size_mb = path.stat().st_size / (1024 * 1024)
+            print("  [ok] detector {:<8} {:<28} {:.1f} MB, conf {:.2f}".format(
+                detector.id, detector.weights, size_mb, detector.conf))
+            for label, threshold in sorted(detector.class_conf_map.items()):
+                print("       {:<8}   class {:<10} conf {:.2f}".format(
+                    "", label, threshold))
+        else:
+            print("  [!] detector {:<8} weights missing: {}".format(
+                detector.id, detector.weights))
+            problems += 1
+
+    known_events = {
+        "weapon_detected", "armed_person", "fire_detected",
+        "smoke_detected", "loitering",
+    }
+    for rule in config.rules:
+        marker = "ok" if rule.event in known_events else "! "
+        if rule.event not in known_events:
+            problems += 1
+        print("  [{}] rule     {:<16} {:<9} {} frame(s), {:.0f}s cooldown -> {}".format(
+            marker, rule.event, rule.severity, rule.min_consecutive_frames,
+            rule.cooldown_seconds, ", ".join(rule.channels)))
+
+    if config.email.is_configured:
+        print("  [ok] email    configured for {} recipient(s)".format(
+            len(config.email.recipients)))
+    else:
+        print("  [--] email    not configured (set SSS_SMTP_* in .env to enable)")
+
+    for module, package, required in (("cv2", "opencv-python", True),
+                                      ("ultralytics", "ultralytics", True),
+                                      ("flask", "Flask", True),
+                                      ("plyer", "plyer", False)):
+        try:
+            __import__(module)
+            print("  [ok] python   {} installed".format(package))
+        except ImportError:
+            if required:
+                print("  [!] python   {} is missing: pip install -r requirements.txt"
+                      .format(package))
+                problems += 1
+            else:
+                print("  [--] python   {} missing; desktop alerts will be skipped"
+                      .format(package))
+
+    return problems
+
+
+def run_display_loop(service, stop_signal):
+    """Optional local window, every camera tiled into one canvas."""
+    import cv2
+    import numpy as np
+
+    from surveillance.render import compose_grid
+
+    window = "Smart Surveillance System"
+    cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(window, 1280, 720)
+
+    while not stop_signal():
+        frames = []
+        for worker in service.workers.values():
+            jpeg = worker.buffer.latest()
+            if jpeg:
+                frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+                if frame is not None:
+                    frames.append(frame)
+
+        if frames:
+            cv2.imshow(window, compose_grid(frames, 1280, 720))
+        if cv2.waitKey(30) & 0xFF in (ord("q"), 27):
+            break
+
+    cv2.destroyAllWindows()
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    config = load_config(args.config)
+
+    if args.check:
+        print("Smart Surveillance System - configuration check\n")
+        problems = check_config(config)
+        print("\n{} problem(s) found.".format(problems) if problems
+              else "\nConfiguration is complete.")
+        return 1 if problems else 0
+
+    from surveillance.pipeline import SurveillanceService
+
+    store = EventStore(config.storage, root=PROJECT_ROOT)
+    alert_manager = AlertManager(
+        rules=config.rules,
+        store=store,
+        channels=build_channels(config),
+        camera_names={c.id: c.name for c in config.cameras},
+    )
+    service = SurveillanceService(config, store, alert_manager)
+
+    stopping = {"flag": False}
+
+    def request_stop(*_):
+        stopping["flag"] = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+
+    log.info("loading models, this takes a moment on first run")
+    service.start()
+
+    try:
+        if args.headless and not args.display:
+            while not stopping["flag"]:
+                time.sleep(0.5)
+        elif args.headless and args.display:
+            run_display_loop(service, lambda: stopping["flag"])
+        else:
+            from surveillance.web import create_app
+
+            app = create_app(service, store, config)
+            if args.display:
+                import threading
+
+                threading.Thread(
+                    target=run_display_loop,
+                    args=(service, lambda: stopping["flag"]),
+                    daemon=True,
+                ).start()
+
+            log.info("dashboard on http://%s:%d", config.web.host, config.web.port)
+            # threaded, or one open MJPEG stream blocks every other route
+            app.run(host=config.web.host, port=config.web.port,
+                    threaded=True, debug=False, use_reloader=False)
+    finally:
+        service.stop()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.exit(main())
+
+
+==============================================================================
+FILE: config.yaml
+90 lines
+==============================================================================
+
+# Operator settings. Secrets go in .env, never here.
+
+cameras:
+  - id: cam-01
+    name: Primary USB camera
+    source: 0                # int = USB device index, URL = network stream
+    enabled: true
+    process_fps: 10
+
+  - id: cam-02
+    name: Wi-Fi camera (east corridor)
+    source: "rtsp://192.168.1.50:554/stream1"
+    enabled: false
+    process_fps: 6
+
+detectors:
+  - id: person
+    weights: weights_people/best.pt
+    conf: 0.40
+    colour: [0, 225, 0]
+    enabled: true
+
+  - id: weapon
+    weights: weights_gun/best.pt
+    conf: 0.40
+    colour: [0, 0, 225]
+    enabled: true
+
+  - id: fire
+    weights: weights_fire/best.pt
+    conf: 0.50
+    colour: [225, 0, 0]
+    enabled: true
+    # Smoke validates at AP@50 0.269 against fire's 0.648, and only finds three
+    # of every ten instances, so it earns a much higher bar. See docs/MODEL_CARD.md.
+    class_conf:
+      fire: 0.50
+      smoke: 0.70
+
+analytics:
+  loiter_seconds: 20.0
+  loiter_radius_px: 80.0
+  track_timeout_seconds: 3.0
+  weapon_person_overlap: 0.30
+
+# min_consecutive_frames is the false-positive guard; cooldown_seconds then
+# suppresses repeats of the same event on the same camera.
+rules:
+  - event: weapon_detected
+    severity: critical
+    cooldown_seconds: 30
+    min_consecutive_frames: 2
+    channels: [desktop, email]
+
+  - event: armed_person
+    severity: critical
+    cooldown_seconds: 30
+    min_consecutive_frames: 2
+    channels: [desktop, email]
+
+  - event: fire_detected
+    severity: critical
+    cooldown_seconds: 60
+    # Four frames: a real fire persists, a red object or reflection usually does not.
+    min_consecutive_frames: 4
+    channels: [desktop, email]
+
+  - event: smoke_detected
+    severity: warning
+    cooldown_seconds: 60
+    min_consecutive_frames: 4
+    channels: [desktop]
+
+  - event: loitering
+    severity: warning
+    cooldown_seconds: 120
+    min_consecutive_frames: 1
+    channels: [desktop]
+
+storage:
+  db_path: data/surveillance.db
+  snapshot_dir: data/snapshots
+  save_snapshots: true       # only frames that raised an alert are ever written
+  retention_days: 30
+
+web:
+  host: 127.0.0.1
+  port: 8000
+  stream_quality: 75
+
+
+==============================================================================
+FILE: requirements.txt
+17 lines
+==============================================================================
+
+# Python 3.9-3.13. Not 3.14: PyTorch has no wheel for it yet, so the
+# ultralytics install fails. Everything listed here is actually imported.
+#
+# On a machine with no NVIDIA card, install the CPU build of torch first and
+# save about 2 GB of unused CUDA libraries:
+#   pip install --extra-index-url https://download.pytorch.org/whl/cpu torch torchvision
+
+ultralytics>=8.3.0,<9      # pulls in torch, torchvision, pillow
+opencv-python>=4.8.0
+numpy>=1.24,<3
+PyYAML>=6.0
+Flask>=3.0
+plyer>=2.1                 # optional: without it, desktop alerts are skipped
+
+# Tests use the standard library only:
+#   python -m unittest discover -s tests -t .
+
+
+==============================================================================
+FILE: .env.example
+16 lines
+==============================================================================
+
+# Copy to .env and fill in. .env is git-ignored - never commit real values.
+
+# --- Email alert channel (optional) ---
+# Leave SSS_SMTP_USER blank to disable email alerts entirely.
+SSS_SMTP_HOST=smtp.gmail.com
+SSS_SMTP_PORT=587
+SSS_SMTP_USER=
+SSS_SMTP_PASSWORD=
+SSS_SMTP_FROM=
+# Comma-separated list of recipients
+SSS_ALERT_RECIPIENTS=
+
+# --- Web dashboard ---
+SSS_WEB_HOST=127.0.0.1
+SSS_WEB_PORT=8000
+
+
+==============================================================================
+FILE: surveillance/__init__.py
+4 lines
+==============================================================================
+
+"""Smart Surveillance System: YOLO11 detection, behavioural analytics, alerting."""
+
+__version__ = "1.0.0"
+
+
+==============================================================================
+FILE: surveillance/config.py
+217 lines
+==============================================================================
+
+"""Settings from config.yaml, secrets from the environment."""
+
+import os
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import yaml
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.yaml"
+
+
+@dataclass(frozen=True)
+class CameraConfig:
+    id: str
+    name: str
+    # Passed straight to cv2.VideoCapture: an int for USB, a URL for RTSP.
+    source: object = 0
+    enabled: bool = True
+    process_fps: float = 10.0
+
+    @property
+    def is_network_source(self):
+        return isinstance(self.source, str) and "://" in self.source
+
+
+@dataclass(frozen=True)
+class DetectorConfig:
+    id: str
+    weights: str
+    conf: float = 0.4
+    enabled: bool = True
+    colour: tuple = (0, 225, 0)  # BGR, as OpenCV wants it
+    keep_classes: tuple = ()
+    class_conf: tuple = ()
+
+    @property
+    def class_conf_map(self):
+        return {str(k).lower(): float(v) for k, v in self.class_conf}
+
+
+@dataclass(frozen=True)
+class AlertRule:
+    event: str
+    severity: str = "warning"
+    cooldown_seconds: float = 30.0
+    min_consecutive_frames: int = 3
+    channels: tuple = ("desktop",)
+
+
+@dataclass(frozen=True)
+class AnalyticsConfig:
+    loiter_seconds: float = 20.0
+    loiter_radius_px: float = 80.0
+    track_timeout_seconds: float = 3.0
+    weapon_person_overlap: float = 0.30
+
+
+@dataclass(frozen=True)
+class StorageConfig:
+    db_path: str = "data/surveillance.db"
+    snapshot_dir: str = "data/snapshots"
+    save_snapshots: bool = True
+    retention_days: int = 30
+
+
+@dataclass(frozen=True)
+class EmailConfig:
+    host: str = ""
+    port: int = 587
+    username: str = ""
+    password: str = field(default="", repr=False)
+    sender: str = ""
+    recipients: tuple = ()
+    use_tls: bool = True
+
+    @property
+    def is_configured(self):
+        return bool(self.host and self.username and self.password and self.recipients)
+
+    @classmethod
+    def from_env(cls, env=None):
+        env = os.environ if env is None else env
+        raw_recipients = env.get("SSS_ALERT_RECIPIENTS", "")
+        recipients = tuple(r.strip() for r in raw_recipients.split(",") if r.strip())
+        username = env.get("SSS_SMTP_USER", "").strip()
+        try:
+            port = int(env.get("SSS_SMTP_PORT", "587"))
+        except ValueError:
+            port = 587
+        return cls(
+            host=env.get("SSS_SMTP_HOST", "").strip(),
+            port=port,
+            username=username,
+            password=env.get("SSS_SMTP_PASSWORD", ""),
+            sender=env.get("SSS_SMTP_FROM", "").strip() or username,
+            recipients=recipients,
+        )
+
+
+@dataclass(frozen=True)
+class WebConfig:
+    host: str = "127.0.0.1"
+    port: int = 8000
+    stream_quality: int = 75
+
+    @classmethod
+    def from_env(cls, base=None, env=None):
+        env = os.environ if env is None else env
+        base = base or cls()
+        try:
+            port = int(env.get("SSS_WEB_PORT", base.port))
+        except ValueError:
+            port = base.port
+        return replace(base, host=env.get("SSS_WEB_HOST", base.host), port=port)
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    cameras: tuple = ()
+    detectors: tuple = ()
+    rules: tuple = ()
+    analytics: AnalyticsConfig = AnalyticsConfig()
+    storage: StorageConfig = StorageConfig()
+    email: EmailConfig = EmailConfig()
+    web: WebConfig = WebConfig()
+
+    def detector(self, detector_id):
+        for d in self.detectors:
+            if d.id == detector_id:
+                return d
+        return None
+
+    def rule(self, event):
+        for r in self.rules:
+            if r.event == event:
+                return r
+        return None
+
+    @property
+    def enabled_cameras(self):
+        return tuple(c for c in self.cameras if c.enabled)
+
+    @property
+    def enabled_detectors(self):
+        return tuple(d for d in self.detectors if d.enabled)
+
+
+def _load_dotenv(path):
+    """Read .env, but never override a variable already set in the shell."""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def load_config(path=None, load_env=True):
+    path = Path(path) if path else DEFAULT_CONFIG_PATH
+    if load_env:
+        _load_dotenv(PROJECT_ROOT / ".env")
+
+    raw = {}
+    if path.exists():
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+    cameras = tuple(
+        CameraConfig(
+            id=str(c["id"]),
+            name=c.get("name", str(c["id"])),
+            source=c.get("source", 0),
+            enabled=bool(c.get("enabled", True)),
+            process_fps=float(c.get("process_fps", 10.0)),
+        )
+        for c in raw.get("cameras", [])
+    )
+
+    detectors = tuple(
+        DetectorConfig(
+            id=str(d["id"]),
+            weights=d["weights"],
+            conf=float(d.get("conf", 0.4)),
+            enabled=bool(d.get("enabled", True)),
+            colour=tuple(d.get("colour", (0, 225, 0))),
+            keep_classes=tuple(d.get("keep_classes", ())),
+            class_conf=tuple(sorted((d.get("class_conf") or {}).items())),
+        )
+        for d in raw.get("detectors", [])
+    )
+
+    rules = tuple(
+        AlertRule(
+            event=str(r["event"]),
+            severity=r.get("severity", "warning"),
+            cooldown_seconds=float(r.get("cooldown_seconds", 30.0)),
+            min_consecutive_frames=int(r.get("min_consecutive_frames", 3)),
+            channels=tuple(r.get("channels", ("desktop",))),
+        )
+        for r in raw.get("rules", [])
+    )
+
+    return AppConfig(
+        cameras=cameras,
+        detectors=detectors,
+        rules=rules,
+        analytics=AnalyticsConfig(**(raw.get("analytics") or {})),
+        storage=StorageConfig(**(raw.get("storage") or {})),
+        email=EmailConfig.from_env(),
+        web=WebConfig.from_env(WebConfig(**(raw.get("web") or {}))),
+    )
+
+
+==============================================================================
+FILE: surveillance/detectors.py
+127 lines
+==============================================================================
+
+"""YOLO model loading and inference."""
+
+import logging
+import time
+from dataclasses import dataclass
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Detection:
+    detector: str
+    label: str
+    confidence: float
+    box: tuple
+
+    @property
+    def centroid(self):
+        x1, y1, x2, y2 = self.box
+        return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+
+    @property
+    def area(self):
+        x1, y1, x2, y2 = self.box
+        return max(0, x2 - x1) * max(0, y2 - y1)
+
+    def iou(self, other):
+        ax1, ay1, ax2, ay2 = self.box
+        bx1, by1, bx2, by2 = other.box
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        if inter == 0:
+            return 0.0
+        union = self.area + other.area - inter
+        return inter / union if union else 0.0
+
+
+class DetectorBundle:
+    """The enabled models, run in sequence over each frame."""
+
+    def __init__(self, detector_configs):
+        self.configs = tuple(d for d in detector_configs if d.enabled)
+        self._models = {}
+        self._loaded = False
+        # Dashboard tweaks live here, not in the frozen config, so a restart
+        # goes back to the reviewed defaults.
+        self._conf_overrides = {}
+
+    def confidence(self, detector_id):
+        cfg = next((c for c in self.configs if c.id == detector_id), None)
+        if cfg is None:
+            return None
+        return self._conf_overrides.get(detector_id, cfg.conf)
+
+    def set_confidence(self, detector_id, value):
+        value = max(0.01, min(0.99, float(value)))
+        self._conf_overrides[detector_id] = value
+        log.info("confidence for %s set to %.2f", detector_id, value)
+        return value
+
+    def load(self):
+        if self._loaded:
+            return
+        # Imported here so the rest of the package works without PyTorch.
+        from ultralytics import YOLO
+
+        from surveillance.config import PROJECT_ROOT
+
+        for cfg in self.configs:
+            log.info("loading detector %s from %s", cfg.id, cfg.weights)
+            # Resolved against the project, not the working directory, so the
+            # system starts from anywhere - the same path --check validates.
+            self._models[cfg.id] = YOLO(str(PROJECT_ROOT / cfg.weights))
+        self._loaded = True
+
+    def class_names(self, detector_id):
+        model = self._models.get(detector_id)
+        return dict(model.names) if model else {}
+
+    def threshold_for(self, cfg, label):
+        """Classes in one model can need very different thresholds - fire
+        validates at AP 0.648, smoke at 0.269."""
+        base = self.confidence(cfg.id)
+        if not cfg.class_conf:
+            return base
+        return float(cfg.class_conf_map.get(str(label).lower(), base))
+
+    def _inference_floor(self, cfg):
+        base = self.confidence(cfg.id)
+        if not cfg.class_conf:
+            return base
+        return min([base] + list(cfg.class_conf_map.values()))
+
+    def detect(self, frame):
+        """Returns (detections, elapsed_ms_by_detector)."""
+        if not self._loaded:
+            self.load()
+
+        detections = []
+        timings = {}
+        for cfg in self.configs:
+            model = self._models[cfg.id]
+            started = time.perf_counter()
+            result = model(frame, conf=self._inference_floor(cfg), verbose=False)[0]
+            timings[cfg.id] = (time.perf_counter() - started) * 1000.0
+
+            for row in result.boxes.data.tolist():
+                x1, y1, x2, y2, confidence, class_id = row
+                class_id = int(class_id)
+                if cfg.keep_classes and class_id not in cfg.keep_classes:
+                    continue
+                # Read the name from the checkpoint; hard-coding class order
+                # breaks silently on retrain.
+                label = model.names[class_id]
+                if float(confidence) < self.threshold_for(cfg, label):
+                    continue
+                detections.append(
+                    Detection(
+                        detector=cfg.id,
+                        label=label,
+                        confidence=float(confidence),
+                        box=(int(x1), int(y1), int(x2), int(y2)),
+                    )
+                )
+        return detections, timings
+
+
+==============================================================================
+FILE: surveillance/analytics.py
+208 lines
+==============================================================================
+
+"""Turns per-frame detections into events, using state across frames."""
+
+import itertools
+import math
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Event:
+    type: str
+    camera_id: str
+    detail: str
+    at: float
+    detections: tuple = ()
+
+    @property
+    def confidence(self):
+        return max((d.confidence for d in self.detections), default=0.0)
+
+
+@dataclass
+class Track:
+    id: int
+    centroid: tuple
+    first_seen: float
+    last_seen: float
+    # Dwell is measured from where the track settled, not from first sight, so
+    # someone walking through never counts as loitering.
+    anchor: tuple = (0.0, 0.0)
+    anchor_since: float = 0.0
+    box: tuple = (0, 0, 0, 0)
+    loiter_reported: bool = False
+
+    def dwell_seconds(self, now):
+        return now - self.anchor_since
+
+
+def _distance(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def containment(inner, outer):
+    """How much of `inner` sits inside `outer`.
+
+    Used instead of IoU because a handgun box is a tiny fraction of a person
+    box - their IoU is near zero even when the gun is in the person's hands.
+    """
+    ax1, ay1, ax2, ay2 = inner.box
+    bx1, by1, bx2, by2 = outer.box
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter == 0 or inner.area == 0:
+        return 0.0
+    return inter / inner.area
+
+
+class AnalyticsEngine:
+    """One per camera. Feed it every processed frame."""
+
+    WEAPON_LABELS = {"handgun", "gun", "pistol", "rifle", "weapon", "knife"}
+    FIRE_LABELS = {"fire", "flame"}
+    SMOKE_LABELS = {"smoke"}
+    PERSON_LABELS = {"person", "people"}
+
+    def __init__(self, camera_id, config):
+        self.camera_id = camera_id
+        self.config = config
+        self.tracks = {}
+        self._ids = itertools.count(1)
+
+    @classmethod
+    def _is(cls, detection, labels):
+        return detection.label.strip().lower() in labels
+
+    def _split(self, detections):
+        people, weapons, fires, smokes = [], [], [], []
+        for d in detections:
+            if self._is(d, self.PERSON_LABELS):
+                people.append(d)
+            elif self._is(d, self.WEAPON_LABELS):
+                weapons.append(d)
+            elif self._is(d, self.FIRE_LABELS):
+                fires.append(d)
+            elif self._is(d, self.SMOKE_LABELS):
+                smokes.append(d)
+        return people, weapons, fires, smokes
+
+    def _update_tracks(self, people, now):
+        """Greedy nearest-centroid matching."""
+        unmatched = list(self.tracks.values())
+        for detection in people:
+            centroid = detection.centroid
+            best, best_distance = None, self.config.loiter_radius_px
+            for track in unmatched:
+                distance = _distance(track.centroid, centroid)
+                if distance <= best_distance:
+                    best, best_distance = track, distance
+
+            if best is None:
+                track_id = next(self._ids)
+                self.tracks[track_id] = Track(
+                    id=track_id,
+                    centroid=centroid,
+                    first_seen=now,
+                    last_seen=now,
+                    anchor=centroid,
+                    anchor_since=now,
+                    box=detection.box,
+                )
+                continue
+
+            unmatched.remove(best)
+            best.centroid = centroid
+            best.last_seen = now
+            best.box = detection.box
+            if _distance(best.anchor, centroid) > self.config.loiter_radius_px:
+                best.anchor = centroid
+                best.anchor_since = now
+                best.loiter_reported = False
+
+        stale = [
+            track_id
+            for track_id, track in self.tracks.items()
+            if now - track.last_seen > self.config.track_timeout_seconds
+        ]
+        for track_id in stale:
+            del self.tracks[track_id]
+
+    def update(self, detections, now):
+        """Events raised by this frame. Suppressing repeats is AlertManager's job."""
+        people, weapons, fires, smokes = self._split(detections)
+        self._update_tracks(people, now)
+        events = []
+
+        for weapon in weapons:
+            carrier = None
+            best_overlap = self.config.weapon_person_overlap
+            for person in people:
+                overlap = containment(weapon, person)
+                if overlap >= best_overlap:
+                    carrier, best_overlap = person, overlap
+
+            if carrier is not None:
+                events.append(
+                    Event(
+                        type="armed_person",
+                        camera_id=self.camera_id,
+                        detail="{} ({:.0%}) associated with a person".format(
+                            weapon.label, weapon.confidence
+                        ),
+                        at=now,
+                        detections=(weapon, carrier),
+                    )
+                )
+            else:
+                events.append(
+                    Event(
+                        type="weapon_detected",
+                        camera_id=self.camera_id,
+                        detail="{} ({:.0%}), no person associated".format(
+                            weapon.label, weapon.confidence
+                        ),
+                        at=now,
+                        detections=(weapon,),
+                    )
+                )
+
+        for fire in fires:
+            events.append(
+                Event(
+                    type="fire_detected",
+                    camera_id=self.camera_id,
+                    detail="fire ({:.0%})".format(fire.confidence),
+                    at=now,
+                    detections=(fire,),
+                )
+            )
+
+        for smoke in smokes:
+            events.append(
+                Event(
+                    type="smoke_detected",
+                    camera_id=self.camera_id,
+                    detail="smoke ({:.0%})".format(smoke.confidence),
+                    at=now,
+                    detections=(smoke,),
+                )
+            )
+
+        for track in self.tracks.values():
+            if track.loiter_reported:
+                continue
+            if track.dwell_seconds(now) >= self.config.loiter_seconds:
+                track.loiter_reported = True
+                events.append(
+                    Event(
+                        type="loitering",
+                        camera_id=self.camera_id,
+                        detail="person stationary for {:.0f}s".format(
+                            track.dwell_seconds(now)
+                        ),
+                        at=now,
+                    )
+                )
+
+        return events
+
+
+==============================================================================
+FILE: surveillance/alerts.py
+165 lines
+==============================================================================
+
+"""Decides which events reach an operator, and delivers them off-thread."""
+
+import logging
+import queue
+import threading
+import time
+from dataclasses import dataclass, replace
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Alert:
+    event_type: str
+    camera_id: str
+    camera_name: str
+    severity: str
+    detail: str
+    confidence: float
+    at: float
+    channels: tuple = ()
+    record_id: int = 0
+
+    @property
+    def title(self):
+        return "{}: {}".format(self.severity.upper(), self.event_type.replace("_", " "))
+
+    @property
+    def message(self):
+        return "{} on {} at {}".format(
+            self.detail, self.camera_name,
+            time.strftime("%H:%M:%S", time.localtime(self.at)),
+        )
+
+
+class AlertManager:
+    def __init__(self, rules, store=None, channels=None, camera_names=None):
+        self.rules = {r.event: r for r in rules}
+        self.store = store
+        self.channels = channels or {}
+        self.camera_names = camera_names or {}
+        self._streaks = {}
+        self._last_fired = {}
+        self._queue = queue.Queue(maxsize=200)
+        self._worker = None
+        self._stop = threading.Event()
+
+    def start(self):
+        if self._worker is not None:
+            return
+        self._stop.clear()
+        self._worker = threading.Thread(
+            target=self._dispatch_loop, name="alert-dispatch", daemon=True
+        )
+        self._worker.start()
+
+    def stop(self, timeout=5.0):
+        if self._worker is None:
+            return
+        self._stop.set()
+        self._queue.put(None)
+        self._worker.join(timeout=timeout)
+        self._worker = None
+
+    def submit(self, events, camera_id, now=None, snapshot=None):
+        """Call once per processed frame, including quiet ones, so streaks for
+        events that have stopped get reset. Returns the alerts that fired.
+
+        `snapshot` is only called when an alert fires, so quiet frames pay
+        nothing for JPEG encoding.
+        """
+        now = time.time() if now is None else now
+        seen = {}
+        for event in events:
+            if event.type not in seen or event.confidence > seen[event.type].confidence:
+                seen[event.type] = event
+
+        for key in list(self._streaks):
+            if key[0] == camera_id and key[1] not in seen:
+                self._streaks[key] = 0
+
+        fired = []
+        for event_type, event in seen.items():
+            rule = self.rules.get(event_type)
+            if rule is None:
+                continue
+
+            key = (camera_id, event_type)
+            self._streaks[key] = self._streaks.get(key, 0) + 1
+            if self._streaks[key] < rule.min_consecutive_frames:
+                continue
+
+            last = self._last_fired.get(key)
+            if last is not None and (now - last) < rule.cooldown_seconds:
+                continue
+
+            self._last_fired[key] = now
+            alert = Alert(
+                event_type=event_type,
+                camera_id=camera_id,
+                camera_name=self.camera_names.get(camera_id, camera_id),
+                severity=rule.severity,
+                detail=event.detail,
+                confidence=event.confidence,
+                at=now,
+                channels=rule.channels,
+            )
+            fired.append(self._persist_and_queue(alert, snapshot))
+
+        return fired
+
+    def _persist_and_queue(self, alert, snapshot):
+        record_id = 0
+        if self.store is not None:
+            snapshot_bytes = None
+            if snapshot is not None:
+                try:
+                    snapshot_bytes = snapshot()
+                except Exception:
+                    log.exception("snapshot capture failed for %s", alert.event_type)
+            record_id = self.store.record(
+                camera_id=alert.camera_id,
+                event_type=alert.event_type,
+                severity=alert.severity,
+                detail=alert.detail,
+                confidence=alert.confidence,
+                at=alert.at,
+                snapshot_bytes=snapshot_bytes,
+            )
+
+        alert = replace(alert, record_id=record_id)
+        try:
+            self._queue.put_nowait(alert)
+        except queue.Full:
+            # Better to drop a notification than stall a camera; it is in the
+            # database either way.
+            log.warning("alert dispatch queue full, dropped %s", alert.event_type)
+        return alert
+
+    def _dispatch_loop(self):
+        while not self._stop.is_set():
+            try:
+                alert = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if alert is None:
+                break
+            for name in alert.channels:
+                channel = self.channels.get(name)
+                if channel is None:
+                    log.warning("no channel named %r configured", name)
+                    continue
+                try:
+                    channel.send(alert)
+                except Exception:
+                    log.exception("channel %s failed to send %s", name, alert.event_type)
+
+    def cooldown_remaining(self, camera_id, event_type, now=None):
+        now = time.time() if now is None else now
+        rule = self.rules.get(event_type)
+        last = self._last_fired.get((camera_id, event_type))
+        if rule is None or last is None:
+            return 0.0
+        return max(0.0, rule.cooldown_seconds - (now - last))
+
+
+==============================================================================
+FILE: surveillance/channels/__init__.py
+18 lines
+==============================================================================
+
+"""Alert delivery. Every channel exposes `name` and `send(alert)`."""
+
+from surveillance.channels.desktop import DesktopChannel
+from surveillance.channels.email import EmailChannel
+
+__all__ = ["DesktopChannel", "EmailChannel", "build_channels"]
+
+
+def build_channels(config):
+    # Email is only registered when SMTP credentials are present, so an
+    # unconfigured checkout runs on desktop alerts instead of logging a
+    # failure per alert.
+    channels = {"desktop": DesktopChannel()}
+    email = EmailChannel(config.email)
+    if email.enabled:
+        channels["email"] = email
+    return channels
+
+
+==============================================================================
+FILE: surveillance/channels/desktop.py
+37 lines
+==============================================================================
+
+"""Desktop notifications, raised from the dispatch thread."""
+
+import logging
+
+log = logging.getLogger(__name__)
+
+APP_NAME = "Smart Surveillance System"
+
+
+class DesktopChannel:
+    name = "desktop"
+
+    def __init__(self, timeout=10):
+        self.timeout = timeout
+        self._notification = None
+
+    def _backend(self):
+        if self._notification is None:
+            from plyer import notification
+
+            self._notification = notification
+        return self._notification
+
+    def send(self, alert):
+        try:
+            self._backend().notify(
+                title=alert.title,
+                message=alert.message,
+                app_name=APP_NAME,
+                timeout=self.timeout,
+            )
+        except Exception:
+            # A missing notification daemon must not stop the pipeline.
+            log.exception("desktop notification failed")
+            return False
+        return True
+
+
+==============================================================================
+FILE: surveillance/channels/email.py
+82 lines
+==============================================================================
+
+"""Email alerts. Credentials come from the environment only."""
+
+import logging
+import smtplib
+import time
+from email.message import EmailMessage
+
+log = logging.getLogger(__name__)
+
+
+class EmailChannel:
+    name = "email"
+
+    def __init__(self, config, timeout=15):
+        self.config = config
+        self.timeout = timeout
+
+    @property
+    def enabled(self):
+        return self.config.is_configured
+
+    def build_message(self, alert, snapshot_bytes=None):
+        message = EmailMessage()
+        message["Subject"] = "[{}] {} on {}".format(
+            alert.severity.upper(),
+            alert.event_type.replace("_", " "),
+            alert.camera_name,
+        )
+        message["From"] = self.config.sender
+        message["To"] = ", ".join(self.config.recipients)
+        message.set_content(
+            "Smart Surveillance System alert\n"
+            "\n"
+            "Event      : {event}\n"
+            "Severity   : {severity}\n"
+            "Camera     : {camera} ({camera_id})\n"
+            "Time       : {when}\n"
+            "Confidence : {confidence:.1%}\n"
+            "Detail     : {detail}\n"
+            "\n"
+            "Alert #{record} is recorded in the event log.\n".format(
+                event=alert.event_type,
+                severity=alert.severity,
+                camera=alert.camera_name,
+                camera_id=alert.camera_id,
+                when=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(alert.at)),
+                confidence=alert.confidence,
+                detail=alert.detail,
+                record=alert.record_id,
+            )
+        )
+        if snapshot_bytes:
+            message.add_attachment(
+                snapshot_bytes,
+                maintype="image",
+                subtype="jpeg",
+                filename="alert-{}.jpg".format(alert.record_id or "snapshot"),
+            )
+        return message
+
+    def send(self, alert, snapshot_bytes=None):
+        if not self.enabled:
+            log.debug("email channel not configured, skipping %s", alert.event_type)
+            return False
+
+        message = self.build_message(alert, snapshot_bytes)
+        try:
+            with smtplib.SMTP(
+                self.config.host, self.config.port, timeout=self.timeout
+            ) as server:
+                if self.config.use_tls:
+                    server.starttls()
+                server.login(self.config.username, self.config.password)
+                server.send_message(message)
+        except Exception:
+            log.exception("email alert failed for %s", alert.event_type)
+            return False
+
+        log.info("emailed %s to %d recipient(s)",
+                 alert.event_type, len(self.config.recipients))
+        return True
+
+
+==============================================================================
+FILE: surveillance/storage.py
+172 lines
+==============================================================================
+
+"""The alert log, and the retention policy that keeps it honest."""
+
+import logging
+import os
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS alerts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    at            REAL    NOT NULL,
+    camera_id     TEXT    NOT NULL,
+    event_type    TEXT    NOT NULL,
+    severity      TEXT    NOT NULL,
+    detail        TEXT    NOT NULL DEFAULT '',
+    confidence    REAL    NOT NULL DEFAULT 0,
+    snapshot      TEXT,
+    acknowledged  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_at ON alerts (at DESC);
+CREATE INDEX IF NOT EXISTS idx_alerts_camera ON alerts (camera_id, at DESC);
+"""
+
+
+@dataclass(frozen=True)
+class AlertRecord:
+    id: int
+    at: float
+    camera_id: str
+    event_type: str
+    severity: str
+    detail: str
+    confidence: float
+    snapshot: str
+    acknowledged: bool
+
+    @classmethod
+    def from_row(cls, row):
+        return cls(
+            id=row["id"],
+            at=row["at"],
+            camera_id=row["camera_id"],
+            event_type=row["event_type"],
+            severity=row["severity"],
+            detail=row["detail"],
+            confidence=row["confidence"],
+            snapshot=row["snapshot"] or "",
+            acknowledged=bool(row["acknowledged"]),
+        )
+
+    @property
+    def timestamp(self):
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.at))
+
+
+class EventStore:
+    def __init__(self, config, root=None):
+        root = Path(root) if root else Path.cwd()
+        self.db_path = root / config.db_path
+        self.snapshot_dir = root / config.snapshot_dir
+        self.save_snapshots = config.save_snapshots
+        self.retention_days = config.retention_days
+        self._write_lock = threading.Lock()
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.save_snapshots:
+            self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as conn, conn:
+            conn.executescript(SCHEMA)
+
+    def _connect(self):
+        """Always wrap in closing(): sqlite3's context manager commits but does
+        not close, which leaks handles and locks the file on Windows."""
+        conn = sqlite3.connect(str(self.db_path), timeout=10)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def record(self, camera_id, event_type, severity, detail, confidence, at=None,
+               snapshot_bytes=None):
+        at = time.time() if at is None else at
+        snapshot_name = ""
+
+        if snapshot_bytes and self.save_snapshots:
+            snapshot_name = "{}_{}_{}.jpg".format(
+                camera_id, event_type, time.strftime("%Y%m%d-%H%M%S", time.localtime(at))
+            )
+            try:
+                (self.snapshot_dir / snapshot_name).write_bytes(snapshot_bytes)
+            except OSError:
+                log.exception("could not write snapshot %s", snapshot_name)
+                snapshot_name = ""
+
+        with self._write_lock, closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                "INSERT INTO alerts (at, camera_id, event_type, severity, detail,"
+                " confidence, snapshot) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (at, camera_id, event_type, severity, detail, confidence, snapshot_name),
+            )
+            return cursor.lastrowid
+
+    def acknowledge(self, alert_id):
+        with self._write_lock, closing(self._connect()) as conn, conn:
+            conn.execute("UPDATE alerts SET acknowledged = 1 WHERE id = ?", (alert_id,))
+
+    def recent(self, limit=50, camera_id=None, severity=None):
+        query = "SELECT * FROM alerts"
+        clauses, params = [], []
+        if camera_id:
+            clauses.append("camera_id = ?")
+            params.append(camera_id)
+        if severity:
+            clauses.append("severity = ?")
+            params.append(severity)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY at DESC LIMIT ?"
+        params.append(int(limit))
+
+        with closing(self._connect()) as conn:
+            return [AlertRecord.from_row(r) for r in conn.execute(query, params)]
+
+    def counts_by_severity(self):
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT severity, COUNT(*) AS n FROM alerts GROUP BY severity"
+            )
+            return {r["severity"]: r["n"] for r in rows}
+
+    def counts_by_event(self):
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT event_type, COUNT(*) AS n FROM alerts"
+                " GROUP BY event_type ORDER BY n DESC"
+            )
+            return {r["event_type"]: r["n"] for r in rows}
+
+    def unacknowledged_count(self):
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM alerts WHERE acknowledged = 0"
+            ).fetchone()
+            return row["n"]
+
+    def purge_expired(self, now=None):
+        """Drop alerts past the retention window. Files go before rows, so an
+        interrupted purge leaves an orphaned row rather than an orphaned image."""
+        if self.retention_days <= 0:
+            return 0
+        now = time.time() if now is None else now
+        cutoff = now - self.retention_days * 86400
+
+        with self._write_lock, closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT id, snapshot FROM alerts WHERE at < ?", (cutoff,)
+            ).fetchall()
+            for row in rows:
+                if row["snapshot"]:
+                    try:
+                        os.remove(self.snapshot_dir / row["snapshot"])
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        log.exception("could not delete snapshot %s", row["snapshot"])
+            conn.execute("DELETE FROM alerts WHERE at < ?", (cutoff,))
+            return len(rows)
+
+
+==============================================================================
+FILE: surveillance/geometry.py
+33 lines
+==============================================================================
+
+"""Sizing helpers, kept free of OpenCV so they can be tested anywhere."""
+
+import math
+
+
+def fit_size(src_width, src_height, box_width, box_height):
+    """Largest size that fits the box without changing the aspect ratio."""
+    if src_width <= 0 or src_height <= 0 or box_width <= 0 or box_height <= 0:
+        return (0, 0)
+    scale = min(box_width / src_width, box_height / src_height)
+    return (max(1, int(src_width * scale)), max(1, int(src_height * scale)))
+
+
+def centre_offset(inner_width, inner_height, box_width, box_height):
+    return (
+        max(0, (box_width - inner_width) // 2),
+        max(0, (box_height - inner_height) // 2),
+    )
+
+
+def grid_shape(count):
+    if count <= 0:
+        return (0, 0)
+    columns = math.ceil(math.sqrt(count))
+    rows = math.ceil(count / columns)
+    return (rows, columns)
+
+
+def clamp_text_origin(x, y, text_height=12, margin=4):
+    """OpenCV takes the text baseline as the origin, so (0, 0) renders the
+    glyphs above the frame where nobody sees them."""
+    return (max(margin, int(x)), max(text_height + margin, int(y)))
+
+
+==============================================================================
+FILE: surveillance/render.py
+96 lines
+==============================================================================
+
+"""Drawing detections onto frames, and tiling frames for a multi-camera view."""
+
+import time
+
+import cv2
+import numpy as np
+
+from surveillance.geometry import centre_offset, clamp_text_origin, fit_size, grid_shape
+
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+DEFAULT_COLOUR = (200, 200, 200)
+SEVERITY_COLOURS = {"critical": (0, 0, 235), "warning": (0, 165, 235)}
+
+
+def _label(frame, text, x, y, colour, scale=0.5, thickness=1):
+    """Text on a filled plate, so it stays readable over any background."""
+    (width, height), baseline = cv2.getTextSize(text, FONT, scale, thickness)
+    x, y = clamp_text_origin(x, y, text_height=height + baseline)
+    cv2.rectangle(
+        frame,
+        (x - 2, y - height - baseline - 2),
+        (x + width + 2, y + 2),
+        colour,
+        cv2.FILLED,
+    )
+    cv2.putText(frame, text, (x, y - baseline + 1), FONT, scale, (255, 255, 255),
+                thickness, cv2.LINE_AA)
+
+
+def annotate(frame, detections, colours, copy=True):
+    # copy defaults to True: sharing one buffer between detectors is how the
+    # old quad view ended up with every panel showing the previous one's boxes.
+    canvas = frame.copy() if copy else frame
+    for detection in detections:
+        colour = tuple(colours.get(detection.detector, DEFAULT_COLOUR))
+        x1, y1, x2, y2 = detection.box
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), colour, 2)
+        _label(
+            canvas,
+            "{} {:.0f}%".format(detection.label, detection.confidence * 100),
+            x1,
+            y1 - 4,
+            colour,
+        )
+    return canvas
+
+
+def stamp_status(frame, camera_name, fps, alert=None):
+    _label(frame, "{}  |  {:.1f} fps".format(camera_name, fps), 8, 22,
+           (60, 60, 60), scale=0.55)
+    _label(frame, time.strftime("%Y-%m-%d %H:%M:%S"), 8, frame.shape[0] - 8,
+           (60, 60, 60), scale=0.45)
+
+    if alert is not None:
+        colour = SEVERITY_COLOURS.get(alert.severity, (0, 140, 235))
+        height, width = frame.shape[:2]
+        cv2.rectangle(frame, (0, 0), (width - 1, height - 1), colour, 6)
+        _label(frame, "{}  {}".format(alert.title, alert.detail),
+               8, 48, colour, scale=0.6, thickness=2)
+    return frame
+
+
+def fit_into(frame, box_width, box_height, background=0):
+    """Letterbox into a box rather than stretching to it."""
+    height, width = frame.shape[:2]
+    new_width, new_height = fit_size(width, height, box_width, box_height)
+    resized = cv2.resize(frame, (new_width, new_height), interpolation=cv2.INTER_AREA)
+
+    canvas = np.full((box_height, box_width, 3), background, dtype=np.uint8)
+    x, y = centre_offset(new_width, new_height, box_width, box_height)
+    canvas[y:y + new_height, x:x + new_width] = resized
+    return canvas
+
+
+def compose_grid(frames, width, height, background=18):
+    canvas = np.full((height, width, 3), background, dtype=np.uint8)
+    if not frames:
+        return canvas
+
+    rows, columns = grid_shape(len(frames))
+    cell_width, cell_height = width // columns, height // rows
+
+    for index, frame in enumerate(frames):
+        row, column = divmod(index, columns)
+        tile = fit_into(frame, cell_width, cell_height, background)
+        y, x = row * cell_height, column * cell_width
+        # Slice by the tile's shape - a fixed width//2 does not always add back
+        # up to width, and the mismatch raises.
+        canvas[y:y + tile.shape[0], x:x + tile.shape[1]] = tile
+    return canvas
+
+
+def encode_jpeg(frame, quality=75):
+    ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    return buffer.tobytes() if ok else None
+
+
+==============================================================================
+FILE: surveillance/pipeline.py
+234 lines
+==============================================================================
+
+"""One capture-and-analyse thread per camera, plus the service that owns them."""
+
+import logging
+import threading
+import time
+
+from surveillance.analytics import AnalyticsEngine
+from surveillance.detectors import DetectorBundle
+from surveillance.render import annotate, encode_jpeg, stamp_status
+
+log = logging.getLogger(__name__)
+
+RECONNECT_DELAY_SECONDS = 5.0
+ALERT_BANNER_SECONDS = 5.0
+
+
+class FrameBuffer:
+    """Holds the latest annotated frame for one camera."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._jpeg = None
+        self._updated_at = 0.0
+        self._new_frame = threading.Condition(self._lock)
+
+    def publish(self, jpeg_bytes):
+        if not jpeg_bytes:
+            return
+        with self._new_frame:
+            self._jpeg = jpeg_bytes
+            self._updated_at = time.time()
+            self._new_frame.notify_all()
+
+    def latest(self):
+        with self._lock:
+            return self._jpeg
+
+    def wait_for_frame(self, timeout=2.0):
+        with self._new_frame:
+            self._new_frame.wait(timeout=timeout)
+            return self._jpeg
+
+    @property
+    def age(self):
+        with self._lock:
+            return time.time() - self._updated_at if self._updated_at else float("inf")
+
+    @property
+    def is_live(self):
+        return self.age < 5.0
+
+
+class CameraWorker(threading.Thread):
+    def __init__(self, camera, config, detectors, alert_manager, inference_lock):
+        super().__init__(name="camera-{}".format(camera.id), daemon=True)
+        self.camera = camera
+        self.config = config
+        self.detectors = detectors
+        self.alerts = alert_manager
+        self.inference_lock = inference_lock
+        self.buffer = FrameBuffer()
+        self.analytics = AnalyticsEngine(camera.id, config.analytics)
+
+        self._stop = threading.Event()
+        self._colours = {d.id: d.colour for d in config.enabled_detectors}
+        self._interval = 1.0 / camera.process_fps if camera.process_fps > 0 else 0.0
+        self._last_alert = None
+        self._last_alert_at = 0.0
+
+        self.frames_processed = 0
+        self.measured_fps = 0.0
+        self.last_error = ""
+
+    def stop(self):
+        self._stop.set()
+
+    def _open(self):
+        import cv2
+
+        capture = cv2.VideoCapture(self.camera.source)
+        if not capture.isOpened():
+            capture.release()
+            return None
+        return capture
+
+    def run(self):
+        while not self._stop.is_set():
+            capture = self._open()
+            if capture is None:
+                self.last_error = "cannot open source {!r}".format(self.camera.source)
+                log.error("[%s] %s", self.camera.id, self.last_error)
+                if self._stop.wait(RECONNECT_DELAY_SECONDS):
+                    break
+                continue
+
+            self.last_error = ""
+            log.info("[%s] capture opened on %r", self.camera.id, self.camera.source)
+            try:
+                self._loop(capture)
+            finally:
+                capture.release()
+
+            if not self._stop.is_set():
+                log.warning("[%s] stream ended, reconnecting", self.camera.id)
+                if self._stop.wait(RECONNECT_DELAY_SECONDS):
+                    break
+
+    def _loop(self, capture):
+        next_process_at = 0.0
+        window_started, window_frames = time.perf_counter(), 0
+
+        while not self._stop.is_set():
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                return  # let run() reconnect
+
+            now = time.time()
+            if now < next_process_at:
+                # Drop surplus frames rather than queue them, so what gets
+                # analysed is always the newest.
+                continue
+            next_process_at = now + self._interval
+
+            self._process(frame, now)
+
+            window_frames += 1
+            elapsed = time.perf_counter() - window_started
+            if elapsed >= 1.0:
+                self.measured_fps = window_frames / elapsed
+                window_started, window_frames = time.perf_counter(), 0
+
+    def _process(self, frame, now):
+        with self.inference_lock:
+            detections, _ = self.detectors.detect(frame)
+
+        events = self.analytics.update(detections, now)
+        annotated = annotate(frame, detections, self._colours)
+
+        fired = self.alerts.submit(
+            events,
+            camera_id=self.camera.id,
+            now=now,
+            snapshot=lambda: encode_jpeg(annotated, quality=85),
+        )
+        if fired:
+            self._last_alert = fired[0]
+            self._last_alert_at = now
+
+        banner = None
+        if self._last_alert and (now - self._last_alert_at) < ALERT_BANNER_SECONDS:
+            banner = self._last_alert
+
+        stamp_status(annotated, self.camera.name, self.measured_fps, banner)
+        self.buffer.publish(encode_jpeg(annotated, self.config.web.stream_quality))
+        self.frames_processed += 1
+
+    @property
+    def status(self):
+        return {
+            "id": self.camera.id,
+            "name": self.camera.name,
+            "source": str(self.camera.source),
+            "network": self.camera.is_network_source,
+            "live": self.buffer.is_live,
+            "fps": round(self.measured_fps, 1),
+            "frames": self.frames_processed,
+            "tracks": len(self.analytics.tracks),
+            "error": self.last_error,
+        }
+
+
+class SurveillanceService:
+    def __init__(self, config, store, alert_manager):
+        self.config = config
+        self.store = store
+        self.alerts = alert_manager
+        self.detectors = DetectorBundle(config.enabled_detectors)
+        self.workers = {}
+        # Ultralytics inference is not re-entrant, so cameras take turns. That
+        # is the scaling limit; tools/evaluate.py --benchmark measures it.
+        self._inference_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._housekeeper = None
+        self.started_at = 0.0
+
+    def start(self, preload=True):
+        if preload:
+            self.detectors.load()
+        self.alerts.start()
+
+        for camera in self.config.enabled_cameras:
+            worker = CameraWorker(
+                camera, self.config, self.detectors, self.alerts, self._inference_lock
+            )
+            self.workers[camera.id] = worker
+            worker.start()
+
+        self._housekeeper = threading.Thread(
+            target=self._housekeeping_loop, name="housekeeping", daemon=True
+        )
+        self._housekeeper.start()
+        self.started_at = time.time()
+        log.info("service started with %d camera(s)", len(self.workers))
+
+    def stop(self):
+        self._stop.set()
+        for worker in self.workers.values():
+            worker.stop()
+        for worker in self.workers.values():
+            worker.join(timeout=5)
+        self.alerts.stop()
+        log.info("service stopped")
+
+    def _housekeeping_loop(self):
+        while not self._stop.wait(3600):
+            try:
+                removed = self.store.purge_expired()
+                if removed:
+                    log.info("retention purge removed %d expired alert(s)", removed)
+            except Exception:
+                log.exception("retention purge failed")
+
+    def buffer(self, camera_id):
+        worker = self.workers.get(camera_id)
+        return worker.buffer if worker else None
+
+    @property
+    def status(self):
+        return {
+            "uptime_seconds": time.time() - self.started_at if self.started_at else 0,
+            "cameras": [w.status for w in self.workers.values()],
+            "unacknowledged": self.store.unacknowledged_count(),
+        }
+
+
+==============================================================================
+FILE: surveillance/web/__init__.py
+6 lines
+==============================================================================
+
+"""Flask dashboard."""
+
+from surveillance.web.app import create_app
+
+__all__ = ["create_app"]
+
+
+==============================================================================
+FILE: surveillance/web/app.py
+174 lines
+==============================================================================
+
+"""Dashboard routes: live streams, the alert log, runtime settings."""
+
+import logging
+import time
+
+from flask import (
+    Flask,
+    Response,
+    abort,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_from_directory,
+    url_for,
+)
+
+log = logging.getLogger(__name__)
+
+BOUNDARY = "frame"
+PLACEHOLDER_WAIT = 0.5
+
+
+def _mjpeg(buffer):
+    while True:
+        jpeg = buffer.wait_for_frame(timeout=2.0)
+        if jpeg is None:
+            time.sleep(PLACEHOLDER_WAIT)
+            continue
+        yield (
+            b"--" + BOUNDARY.encode() + b"\r\n"
+            b"Content-Type: image/jpeg\r\n"
+            b"Content-Length: " + str(len(jpeg)).encode() + b"\r\n\r\n"
+            + jpeg + b"\r\n"
+        )
+
+
+def create_app(service, store, config):
+    app = Flask(__name__)
+    app.config["SERVICE"] = service
+    app.config["STORE"] = store
+    app.config["APP_CONFIG"] = config
+
+    @app.template_filter("clock")
+    def clock(value):
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(value))
+
+    @app.template_filter("ago")
+    def ago(value):
+        seconds = max(0, time.time() - value)
+        for limit, unit, name in ((60, 1, "s"), (3600, 60, "m"), (86400, 3600, "h")):
+            if seconds < limit:
+                return "{:.0f}{} ago".format(seconds / unit, name)
+        return "{:.0f}d ago".format(seconds / 86400)
+
+    @app.route("/")
+    def dashboard():
+        return render_template(
+            "dashboard.html",
+            status=service.status,
+            alerts=store.recent(limit=12),
+            severity_counts=store.counts_by_severity(),
+            event_counts=store.counts_by_event(),
+        )
+
+    @app.route("/events")
+    def events():
+        camera_id = request.args.get("camera") or None
+        severity = request.args.get("severity") or None
+        limit = min(500, max(10, request.args.get("limit", 100, type=int)))
+        return render_template(
+            "events.html",
+            alerts=store.recent(limit=limit, camera_id=camera_id, severity=severity),
+            cameras=config.enabled_cameras,
+            selected_camera=camera_id,
+            selected_severity=severity,
+            limit=limit,
+        )
+
+    @app.route("/settings", methods=["GET", "POST"])
+    def settings():
+        if request.method == "POST":
+            for detector in config.enabled_detectors:
+                field = "conf_{}".format(detector.id)
+                if field in request.form:
+                    try:
+                        service.detectors.set_confidence(
+                            detector.id, float(request.form[field])
+                        )
+                    except (TypeError, ValueError):
+                        log.warning("ignored bad confidence for %s", detector.id)
+
+            for event, rule in list(service.alerts.rules.items()):
+                cooldown = request.form.get("cooldown_{}".format(event), type=float)
+                frames = request.form.get("frames_{}".format(event), type=int)
+                if cooldown is None and frames is None:
+                    continue
+                from dataclasses import replace
+
+                service.alerts.rules[event] = replace(
+                    rule,
+                    cooldown_seconds=max(0.0, cooldown) if cooldown is not None
+                    else rule.cooldown_seconds,
+                    min_consecutive_frames=max(1, frames) if frames is not None
+                    else rule.min_consecutive_frames,
+                )
+            return redirect(url_for("settings", saved=1))
+
+        return render_template(
+            "settings.html",
+            detectors=[
+                {
+                    "id": d.id,
+                    "weights": d.weights,
+                    "configured": d.conf,
+                    "active": service.detectors.confidence(d.id),
+                }
+                for d in config.enabled_detectors
+            ],
+            rules=service.alerts.rules,
+            email_enabled="email" in service.alerts.channels,
+            storage=config.storage,
+            saved=request.args.get("saved"),
+        )
+
+    @app.route("/stream/<camera_id>")
+    def stream(camera_id):
+        buffer = service.buffer(camera_id)
+        if buffer is None:
+            abort(404)
+        return Response(
+            _mjpeg(buffer),
+            mimetype="multipart/x-mixed-replace; boundary=" + BOUNDARY,
+        )
+
+    @app.route("/snapshot/<path:filename>")
+    def snapshot(filename):
+        # send_from_directory rejects traversal outside the snapshot folder.
+        return send_from_directory(store.snapshot_dir, filename)
+
+    @app.route("/alerts/<int:alert_id>/ack", methods=["POST"])
+    def acknowledge(alert_id):
+        store.acknowledge(alert_id)
+        if request.headers.get("Accept", "").startswith("application/json"):
+            return jsonify({"ok": True, "id": alert_id})
+        return redirect(request.referrer or url_for("dashboard"))
+
+    @app.route("/api/status")
+    def api_status():
+        return jsonify(service.status)
+
+    @app.route("/api/alerts")
+    def api_alerts():
+        limit = min(500, max(1, request.args.get("limit", 50, type=int)))
+        return jsonify(
+            [
+                {
+                    "id": a.id,
+                    "at": a.at,
+                    "timestamp": a.timestamp,
+                    "camera": a.camera_id,
+                    "event": a.event_type,
+                    "severity": a.severity,
+                    "detail": a.detail,
+                    "confidence": a.confidence,
+                    "acknowledged": a.acknowledged,
+                    "snapshot": a.snapshot,
+                }
+                for a in store.recent(limit=limit)
+            ]
+        )
+
+    return app
+
+
+==============================================================================
+FILE: surveillance/web/templates/base.html
+36 lines
+==============================================================================
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Smart Surveillance System{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" aria-hidden="true"></span>
+      Smart Surveillance System
+    </div>
+    <nav>
+      <a href="{{ url_for('dashboard') }}"
+         class="{{ 'active' if request.endpoint == 'dashboard' }}">Live</a>
+      <a href="{{ url_for('events') }}"
+         class="{{ 'active' if request.endpoint == 'events' }}">Event log</a>
+      <a href="{{ url_for('settings') }}"
+         class="{{ 'active' if request.endpoint == 'settings' }}">Settings</a>
+    </nav>
+  </header>
+
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer>
+    Local processing only &middot; snapshots are kept for
+    {{ config_retention if config_retention is defined else '30' }} days &middot;
+    frames without an alert are never written to disk
+  </footer>
+</body>
+</html>
+
+
+==============================================================================
+FILE: surveillance/web/templates/dashboard.html
+98 lines
+==============================================================================
+
+{% extends "base.html" %}
+{% block title %}Live &middot; Smart Surveillance System{% endblock %}
+
+{% block content %}
+<section class="stats">
+  <div class="stat">
+    <span class="label">Cameras online</span>
+    <span class="value">{{ status.cameras | selectattr('live') | list | length }}<span class="of">/{{ status.cameras | length }}</span></span>
+  </div>
+  <div class="stat {{ 'attention' if status.unacknowledged }}">
+    <span class="label">Unacknowledged</span>
+    <span class="value">{{ status.unacknowledged }}</span>
+  </div>
+  <div class="stat">
+    <span class="label">Critical logged</span>
+    <span class="value">{{ severity_counts.get('critical', 0) }}</span>
+  </div>
+  <div class="stat">
+    <span class="label">Warnings logged</span>
+    <span class="value">{{ severity_counts.get('warning', 0) }}</span>
+  </div>
+</section>
+
+<section class="cameras">
+  {% for camera in status.cameras %}
+  <article class="camera">
+    <header>
+      <h2>{{ camera.name }}</h2>
+      <span class="pill {{ 'live' if camera.live else 'down' }}">
+        {{ 'LIVE' if camera.live else 'OFFLINE' }}
+      </span>
+    </header>
+    <div class="feed">
+      {% if camera.live %}
+        <img src="{{ url_for('stream', camera_id=camera.id) }}"
+             alt="Annotated live feed from {{ camera.name }}">
+      {% else %}
+        <p class="offline">
+          No signal from <code>{{ camera.source }}</code>
+          {% if camera.error %}<br><span class="err">{{ camera.error }}</span>{% endif %}
+        </p>
+      {% endif %}
+    </div>
+    <footer class="meta">
+      <span>{{ camera.fps }} fps processed</span>
+      <span>{{ camera.frames }} frames</span>
+      <span>{{ camera.tracks }} tracked</span>
+      <span>{{ 'network' if camera.network else 'usb' }}</span>
+    </footer>
+  </article>
+  {% else %}
+  <p class="empty">No cameras enabled. Add one in <code>config.yaml</code>.</p>
+  {% endfor %}
+</section>
+
+<section class="recent">
+  <header class="section-head">
+    <h2>Recent alerts</h2>
+    <a href="{{ url_for('events') }}">Full log &rarr;</a>
+  </header>
+
+  {% if alerts %}
+  <ul class="alert-list">
+    {% for alert in alerts %}
+    <li class="alert sev-{{ alert.severity }} {{ 'acked' if alert.acknowledged }}">
+      {% if alert.snapshot %}
+      <a class="thumb" href="{{ url_for('snapshot', filename=alert.snapshot) }}">
+        <img src="{{ url_for('snapshot', filename=alert.snapshot) }}" alt="Snapshot for alert {{ alert.id }}">
+      </a>
+      {% else %}
+      <span class="thumb blank" aria-hidden="true"></span>
+      {% endif %}
+
+      <div class="body">
+        <p class="headline">
+          <span class="sev">{{ alert.severity }}</span>
+          {{ alert.event_type.replace('_', ' ') }}
+        </p>
+        <p class="detail">{{ alert.detail }}</p>
+        <p class="when">{{ alert.camera_id }} &middot; {{ alert.at | clock }} &middot; {{ alert.at | ago }}</p>
+      </div>
+
+      {% if not alert.acknowledged %}
+      <form method="post" action="{{ url_for('acknowledge', alert_id=alert.id) }}">
+        <button type="submit">Acknowledge</button>
+      </form>
+      {% else %}
+      <span class="acked-tag">acknowledged</span>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">Nothing logged yet.</p>
+  {% endif %}
+</section>
+{% endblock %}
+
+
+==============================================================================
+FILE: surveillance/web/templates/events.html
+85 lines
+==============================================================================
+
+{% extends "base.html" %}
+{% block title %}Event log &middot; Smart Surveillance System{% endblock %}
+
+{% block content %}
+<section class="section-head">
+  <h2>Event log</h2>
+  <form class="filters" method="get">
+    <label>
+      Camera
+      <select name="camera">
+        <option value="">All</option>
+        {% for camera in cameras %}
+        <option value="{{ camera.id }}" {{ 'selected' if selected_camera == camera.id }}>
+          {{ camera.name }}
+        </option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      Severity
+      <select name="severity">
+        <option value="">All</option>
+        {% for level in ['critical', 'warning', 'info'] %}
+        <option value="{{ level }}" {{ 'selected' if selected_severity == level }}>
+          {{ level }}
+        </option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      Show
+      <input type="number" name="limit" min="10" max="500" step="10" value="{{ limit }}">
+    </label>
+    <button type="submit">Apply</button>
+  </form>
+</section>
+
+{% if alerts %}
+<div class="table-wrap">
+  <table class="log">
+    <thead>
+      <tr>
+        <th>#</th><th>Time</th><th>Camera</th><th>Event</th>
+        <th>Severity</th><th class="num">Confidence</th><th>Detail</th>
+        <th>Snapshot</th><th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for alert in alerts %}
+      <tr class="sev-{{ alert.severity }} {{ 'acked' if alert.acknowledged }}">
+        <td class="num">{{ alert.id }}</td>
+        <td class="nowrap">{{ alert.at | clock }}</td>
+        <td>{{ alert.camera_id }}</td>
+        <td>{{ alert.event_type.replace('_', ' ') }}</td>
+        <td><span class="sev">{{ alert.severity }}</span></td>
+        <td class="num">{{ '%.0f%%' % (alert.confidence * 100) }}</td>
+        <td>{{ alert.detail }}</td>
+        <td>
+          {% if alert.snapshot %}
+          <a href="{{ url_for('snapshot', filename=alert.snapshot) }}">view</a>
+          {% else %}&mdash;{% endif %}
+        </td>
+        <td>
+          {% if alert.acknowledged %}
+          <span class="acked-tag">acked</span>
+          {% else %}
+          <form method="post" action="{{ url_for('acknowledge', alert_id=alert.id) }}">
+            <button type="submit">Ack</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="note">
+  Showing {{ alerts | length }} record(s). Snapshots older than the retention
+  window are deleted automatically along with their log entries.
+</p>
+{% else %}
+<p class="empty">No alerts match this filter.</p>
+{% endif %}
+{% endblock %}
+
+
+==============================================================================
+FILE: surveillance/web/templates/settings.html
+91 lines
+==============================================================================
+
+{% extends "base.html" %}
+{% block title %}Settings &middot; Smart Surveillance System{% endblock %}
+
+{% block content %}
+<section class="section-head">
+  <h2>Runtime configuration</h2>
+  {% if saved %}<p class="saved">Applied to the running system.</p>{% endif %}
+</section>
+
+<p class="note">
+  Changes here take effect immediately but are not written back to
+  <code>config.yaml</code>, so a restart returns to the reviewed defaults.
+</p>
+
+<form method="post">
+  <h3>Detection thresholds</h3>
+  <div class="table-wrap">
+    <table class="log">
+      <thead>
+        <tr><th>Detector</th><th>Weights</th><th class="num">Default</th><th class="num">Active</th></tr>
+      </thead>
+      <tbody>
+        {% for detector in detectors %}
+        <tr>
+          <td>{{ detector.id }}</td>
+          <td><code>{{ detector.weights }}</code></td>
+          <td class="num">{{ '%.2f' % detector.configured }}</td>
+          <td class="num">
+            <input type="number" name="conf_{{ detector.id }}" step="0.01"
+                   min="0.01" max="0.99" value="{{ '%.2f' % detector.active }}">
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Alert rules</h3>
+  <p class="note">
+    <strong>Consecutive frames</strong> is the false-positive guard: the
+    condition must hold for that many processed frames before anyone is
+    notified. <strong>Cooldown</strong> then suppresses repeats of the same
+    event on the same camera.
+  </p>
+  <div class="table-wrap">
+    <table class="log">
+      <thead>
+        <tr>
+          <th>Event</th><th>Severity</th><th class="num">Consecutive frames</th>
+          <th class="num">Cooldown (s)</th><th>Channels</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for event, rule in rules.items() %}
+        <tr>
+          <td>{{ event.replace('_', ' ') }}</td>
+          <td><span class="sev">{{ rule.severity }}</span></td>
+          <td class="num">
+            <input type="number" name="frames_{{ event }}" min="1" max="60"
+                   value="{{ rule.min_consecutive_frames }}">
+          </td>
+          <td class="num">
+            <input type="number" name="cooldown_{{ event }}" min="0" max="3600"
+                   step="5" value="{{ rule.cooldown_seconds | int }}">
+          </td>
+          <td>
+            {% for channel in rule.channels %}
+              <span class="chip {{ 'off' if channel == 'email' and not email_enabled }}">
+                {{ channel }}{% if channel == 'email' and not email_enabled %} (not configured){% endif %}
+              </span>
+            {% endfor %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <button type="submit" class="primary">Apply changes</button>
+</form>
+
+<h3>Data retention</h3>
+<ul class="facts">
+  <li>Snapshots saved: <strong>{{ 'only for alerts' if storage.save_snapshots else 'disabled' }}</strong></li>
+  <li>Retention window: <strong>{{ storage.retention_days }} days</strong>, purged hourly</li>
+  <li>Event log: <code>{{ storage.db_path }}</code></li>
+  <li>Email channel: <strong>{{ 'configured' if email_enabled else 'not configured' }}</strong>
+      &mdash; credentials come from the environment, never from a file in the repository</li>
+</ul>
+{% endblock %}
+
+
+==============================================================================
+FILE: surveillance/web/static/dashboard.css
+186 lines
+==============================================================================
+
+:root {
+  --bg: #12161b;
+  --panel: #1a2027;
+  --panel-2: #212932;
+  --line: #2c353f;
+  --ink: #e7ecf2;
+  --ink-2: #aab6c3;
+  --muted: #7d8a98;
+  --accent: #4ec3d9;
+  --critical: #ef5f57;
+  --warning: #e0a63c;
+  --ok: #57c08a;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+/* ---- chrome ---- */
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 24px; padding: 14px 24px;
+  background: var(--panel); border-bottom: 1px solid var(--line);
+  position: sticky; top: 0; z-index: 10;
+}
+.brand { font-weight: 650; letter-spacing: .01em; display: flex; align-items: center; gap: 10px; }
+.brand .dot {
+  width: 9px; height: 9px; border-radius: 50%;
+  background: var(--ok); box-shadow: 0 0 0 3px rgba(87, 192, 138, .18);
+}
+.topbar nav { display: flex; gap: 4px; }
+.topbar nav a {
+  color: var(--ink-2); text-decoration: none;
+  padding: 7px 14px; border-radius: 6px; font-size: .9375rem;
+}
+.topbar nav a:hover { background: var(--panel-2); color: var(--ink); }
+.topbar nav a.active { background: var(--panel-2); color: var(--accent); }
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+
+main { max-width: 1240px; margin: 0 auto; padding: 24px; }
+footer {
+  max-width: 1240px; margin: 0 auto; padding: 8px 24px 40px;
+  color: var(--muted); font-size: .8125rem;
+}
+
+h2 { font-size: 1.125rem; margin: 0; font-weight: 650; }
+h3 { font-size: .8125rem; text-transform: uppercase; letter-spacing: .08em;
+     color: var(--muted); margin: 32px 0 12px; }
+code { font-family: var(--mono); font-size: .875em; color: var(--ink-2); }
+
+/* ---- stats ---- */
+.stats {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px; margin-bottom: 24px;
+}
+.stat {
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 14px 16px;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.stat .label { font-size: .75rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.stat .value { font-size: 1.75rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.stat .of { font-size: 1rem; color: var(--muted); font-weight: 400; }
+.stat.attention { border-color: var(--warning); }
+.stat.attention .value { color: var(--warning); }
+
+/* ---- cameras ---- */
+.cameras {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  gap: 16px; margin-bottom: 32px;
+}
+.camera { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.camera > header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 16px; border-bottom: 1px solid var(--line);
+}
+.camera .feed { background: #000; aspect-ratio: 4 / 3; display: grid; place-items: center; }
+.camera .feed img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.camera .offline { color: var(--muted); text-align: center; padding: 20px; margin: 0; }
+.camera .offline .err { color: var(--critical); font-family: var(--mono); font-size: .8125rem; }
+.camera .meta {
+  display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 10px 16px;
+  color: var(--muted); font-size: .8125rem; font-family: var(--mono);
+}
+
+.pill {
+  font-size: .6875rem; font-weight: 700; letter-spacing: .09em;
+  padding: 3px 9px; border-radius: 999px;
+}
+.pill.live { background: rgba(87, 192, 138, .16); color: var(--ok); }
+.pill.down { background: rgba(239, 95, 87, .16); color: var(--critical); }
+
+/* ---- sections ---- */
+.section-head {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 12px; margin-bottom: 14px;
+}
+.section-head a { color: var(--accent); text-decoration: none; font-size: .9375rem; }
+.empty, .note { color: var(--muted); font-size: .875rem; }
+.saved { color: var(--ok); font-size: .875rem; margin: 0; }
+
+/* ---- alert list ---- */
+.alert-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.alert {
+  display: grid; grid-template-columns: 96px 1fr auto; gap: 14px; align-items: center;
+  background: var(--panel); border: 1px solid var(--line);
+  border-left: 4px solid var(--muted); border-radius: 8px; padding: 10px 14px;
+}
+.alert.sev-critical { border-left-color: var(--critical); }
+.alert.sev-warning { border-left-color: var(--warning); }
+.alert.acked { opacity: .55; }
+.alert .thumb { display: block; width: 96px; height: 62px; border-radius: 5px; overflow: hidden; background: #000; }
+.alert .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.alert .thumb.blank { background: var(--panel-2); }
+.alert .body p { margin: 0; }
+.alert .headline { font-weight: 600; text-transform: capitalize; }
+.alert .detail { color: var(--ink-2); font-size: .875rem; }
+.alert .when { color: var(--muted); font-size: .78125rem; font-family: var(--mono); }
+
+.sev {
+  font-size: .6875rem; text-transform: uppercase; letter-spacing: .08em;
+  font-weight: 700; margin-right: 8px;
+}
+.sev-critical .sev { color: var(--critical); }
+.sev-warning .sev { color: var(--warning); }
+.acked-tag { color: var(--muted); font-size: .75rem; text-transform: uppercase; letter-spacing: .07em; }
+
+/* ---- forms ---- */
+button, .primary {
+  background: var(--panel-2); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 6px;
+  padding: 7px 14px; font: inherit; font-size: .875rem; cursor: pointer;
+}
+button:hover { border-color: var(--accent); color: var(--accent); }
+button.primary { background: var(--accent); color: #08191d; border-color: var(--accent); font-weight: 600; margin-top: 20px; }
+button.primary:hover { filter: brightness(1.1); color: #08191d; }
+
+input, select {
+  background: var(--bg); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 5px;
+  padding: 6px 8px; font: inherit; font-size: .875rem;
+}
+input[type="number"] { width: 90px; text-align: right; font-family: var(--mono); }
+
+.filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+.filters label { display: flex; flex-direction: column; gap: 4px;
+  font-size: .75rem; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
+
+/* ---- tables ---- */
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+table.log { border-collapse: collapse; width: 100%; font-size: .875rem; min-width: 780px; }
+table.log th, table.log td { padding: 9px 14px; text-align: left; border-bottom: 1px solid var(--line); }
+table.log thead th {
+  font-size: .6875rem; text-transform: uppercase; letter-spacing: .08em;
+  color: var(--muted); background: var(--panel-2); white-space: nowrap;
+}
+table.log tbody tr:last-child td { border-bottom: none; }
+table.log tbody tr.acked { opacity: .55; }
+table.log .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+table.log .nowrap { white-space: nowrap; font-family: var(--mono); font-size: .8125rem; }
+table.log a { color: var(--accent); }
+table.log form { margin: 0; }
+
+.chip {
+  display: inline-block; font-size: .75rem; padding: 2px 8px; border-radius: 999px;
+  background: var(--panel-2); color: var(--ink-2); margin-right: 4px;
+}
+.chip.off { color: var(--muted); text-decoration: line-through; }
+
+.facts { color: var(--ink-2); font-size: .9375rem; padding-left: 20px; }
+.facts li { margin-bottom: 6px; }
+
+@media (max-width: 640px) {
+  .alert { grid-template-columns: 1fr; }
+  .alert .thumb { width: 100%; height: 140px; }
+  main { padding: 16px; }
+}
+
+
+==============================================================================
+FILE: tests/__init__.py
+10 lines
+==============================================================================
+
+"""python -m unittest discover -s tests -t .
+
+Runs without OpenCV or PyTorch; everything but model inference is covered.
+"""
+
+import logging
+
+# Some tests exercise failure paths that log tracebacks on purpose.
+logging.disable(logging.ERROR)
+
+
+==============================================================================
+FILE: tests/test_analytics.py
+131 lines
+==============================================================================
+
+"""Weapon association, loitering, and hazard events."""
+
+import unittest
+
+from surveillance.analytics import AnalyticsEngine, containment
+from surveillance.config import AnalyticsConfig
+from surveillance.detectors import Detection
+
+
+def person(box, confidence=0.9):
+    return Detection(detector="person", label="person", confidence=confidence, box=box)
+
+
+def handgun(box, confidence=0.8):
+    return Detection(detector="weapon", label="Handgun", confidence=confidence, box=box)
+
+
+class ContainmentTests(unittest.TestCase):
+    def test_fully_inside_is_one(self):
+        inner = handgun((110, 210, 130, 230))
+        outer = person((100, 200, 200, 400))
+        self.assertAlmostEqual(containment(inner, outer), 1.0)
+
+    def test_disjoint_is_zero(self):
+        self.assertEqual(containment(handgun((0, 0, 10, 10)),
+                                     person((500, 500, 600, 700))), 0.0)
+
+    def test_half_overlap(self):
+        # Weapon box 20 wide; only 10 of it falls inside the person box.
+        inner = handgun((90, 210, 110, 230))
+        outer = person((100, 200, 200, 400))
+        self.assertAlmostEqual(containment(inner, outer), 0.5)
+
+    def test_iou_would_have_missed_this(self):
+        # Why containment is used instead of IoU.
+        inner = handgun((150, 300, 175, 320))
+        outer = person((100, 200, 250, 600))
+        self.assertAlmostEqual(containment(inner, outer), 1.0)
+        self.assertLess(inner.iou(outer), 0.02)
+
+
+class WeaponAssociationTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = AnalyticsEngine("cam-01", AnalyticsConfig())
+
+    def test_weapon_on_person_is_armed_person(self):
+        events = self.engine.update(
+            [person((100, 200, 250, 600)), handgun((150, 300, 175, 320))], now=1000.0
+        )
+        types = {e.type for e in events}
+        self.assertIn("armed_person", types)
+        self.assertNotIn("weapon_detected", types)
+
+    def test_weapon_alone_is_weapon_detected(self):
+        events = self.engine.update([handgun((10, 10, 40, 30))], now=1000.0)
+        self.assertEqual([e.type for e in events], ["weapon_detected"])
+
+    def test_weapon_far_from_person_is_not_associated(self):
+        events = self.engine.update(
+            [person((100, 200, 250, 600)), handgun((800, 50, 830, 70))], now=1000.0
+        )
+        self.assertEqual([e.type for e in events], ["weapon_detected"])
+
+    def test_event_carries_the_detections_that_caused_it(self):
+        events = self.engine.update(
+            [person((100, 200, 250, 600)), handgun((150, 300, 175, 320), 0.77)],
+            now=1000.0,
+        )
+        self.assertEqual(len(events[0].detections), 2)
+        self.assertAlmostEqual(events[0].confidence, 0.9)
+
+
+class HazardTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = AnalyticsEngine("cam-01", AnalyticsConfig())
+
+    def test_fire_and_smoke_are_separate_events(self):
+        detections = [
+            Detection("fire", "fire", 0.7, (0, 0, 50, 50)),
+            Detection("fire", "smoke", 0.6, (60, 0, 110, 50)),
+        ]
+        types = {e.type for e in self.engine.update(detections, now=1.0)}
+        self.assertEqual(types, {"fire_detected", "smoke_detected"})
+
+    def test_labels_are_matched_case_insensitively(self):
+        detections = [Detection("weapon", "HANDGUN", 0.9, (0, 0, 20, 20))]
+        self.assertEqual(self.engine.update(detections, now=1.0)[0].type,
+                         "weapon_detected")
+
+
+class LoiteringTests(unittest.TestCase):
+    def setUp(self):
+        self.config = AnalyticsConfig(loiter_seconds=10.0, loiter_radius_px=80.0)
+        self.engine = AnalyticsEngine("cam-01", self.config)
+
+    def test_stationary_person_loiters(self):
+        box = (100, 200, 200, 500)
+        self.assertEqual(self.engine.update([person(box)], now=0.0), [])
+        events = self.engine.update([person(box)], now=11.0)
+        self.assertEqual([e.type for e in events], ["loitering"])
+
+    def test_loitering_is_reported_once_per_dwell(self):
+        box = (100, 200, 200, 500)
+        self.engine.update([person(box)], now=0.0)
+        self.engine.update([person(box)], now=11.0)
+        self.assertEqual(self.engine.update([person(box)], now=12.0), [])
+
+    def test_person_walking_through_does_not_loiter(self):
+        for step in range(12):
+            # 100 px per second: well beyond the 80 px anchor radius each frame.
+            x = 100 + step * 100
+            self.engine.update([person((x, 200, x + 100, 500))], now=float(step))
+        events = self.engine.update([person((1400, 200, 1500, 500))], now=12.0)
+        self.assertEqual(events, [])
+
+    def test_tracks_expire_after_the_timeout(self):
+        self.engine.update([person((100, 200, 200, 500))], now=0.0)
+        self.assertEqual(len(self.engine.tracks), 1)
+        self.engine.update([], now=self.config.track_timeout_seconds + 1)
+        self.assertEqual(len(self.engine.tracks), 0)
+
+    def test_two_people_are_tracked_separately(self):
+        self.engine.update(
+            [person((100, 200, 200, 500)), person((800, 200, 900, 500))], now=0.0
+        )
+        self.assertEqual(len(self.engine.tracks), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+==============================================================================
+FILE: tests/test_alerts.py
+211 lines
+==============================================================================
+
+"""Debouncing, cooldown and dispatch - the alert-fatigue guarantees."""
+
+import time
+import unittest
+
+from surveillance.alerts import AlertManager
+from surveillance.analytics import Event
+from surveillance.config import AlertRule
+
+
+class RecordingChannel:
+    name = "recording"
+
+    def __init__(self):
+        self.sent = []
+
+    def send(self, alert):
+        self.sent.append(alert)
+
+
+class ExplodingChannel:
+    name = "exploding"
+
+    def send(self, alert):
+        raise RuntimeError("channel is down")
+
+
+def weapon_event(at=0.0, confidence=0.8):
+    return Event(type="weapon_detected", camera_id="cam-01",
+                 detail="Handgun ({:.0%})".format(confidence), at=at)
+
+
+class DebounceTests(unittest.TestCase):
+    def setUp(self):
+        self.rule = AlertRule(event="weapon_detected", severity="critical",
+                              cooldown_seconds=30.0, min_consecutive_frames=3)
+        self.manager = AlertManager(rules=[self.rule])
+
+    def test_single_frame_does_not_fire(self):
+        self.assertEqual(self.manager.submit([weapon_event()], "cam-01", now=0.0), [])
+
+    def test_fires_on_the_nth_consecutive_frame(self):
+        self.assertEqual(self.manager.submit([weapon_event()], "cam-01", now=0.0), [])
+        self.assertEqual(self.manager.submit([weapon_event()], "cam-01", now=0.1), [])
+        fired = self.manager.submit([weapon_event()], "cam-01", now=0.2)
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(fired[0].event_type, "weapon_detected")
+        self.assertEqual(fired[0].severity, "critical")
+
+    def test_a_quiet_frame_resets_the_streak(self):
+        self.manager.submit([weapon_event()], "cam-01", now=0.0)
+        self.manager.submit([weapon_event()], "cam-01", now=0.1)
+        self.manager.submit([], "cam-01", now=0.2)          # nothing detected
+        self.assertEqual(self.manager.submit([weapon_event()], "cam-01", now=0.3), [])
+
+    def test_streaks_are_tracked_per_camera(self):
+        for now in (0.0, 0.1):
+            self.manager.submit([weapon_event()], "cam-01", now=now)
+        # cam-02 starts its own streak; it must not inherit cam-01's.
+        self.assertEqual(self.manager.submit([weapon_event()], "cam-02", now=0.2), [])
+
+    def test_a_quiet_frame_on_one_camera_leaves_the_other_alone(self):
+        self.manager.submit([weapon_event()], "cam-01", now=0.0)
+        self.manager.submit([weapon_event()], "cam-01", now=0.1)
+        self.manager.submit([], "cam-02", now=0.15)
+        self.assertEqual(len(self.manager.submit([weapon_event()], "cam-01", now=0.2)), 1)
+
+
+class CooldownTests(unittest.TestCase):
+    def setUp(self):
+        self.manager = AlertManager(rules=[
+            AlertRule(event="weapon_detected", severity="critical",
+                      cooldown_seconds=30.0, min_consecutive_frames=1)
+        ])
+
+    def test_repeats_are_suppressed_within_the_cooldown(self):
+        self.assertEqual(len(self.manager.submit([weapon_event()], "cam-01", now=0.0)), 1)
+        for now in (1.0, 5.0, 29.9):
+            self.assertEqual(self.manager.submit([weapon_event()], "cam-01", now=now), [])
+
+    def test_fires_again_once_the_cooldown_expires(self):
+        self.manager.submit([weapon_event()], "cam-01", now=0.0)
+        self.assertEqual(len(self.manager.submit([weapon_event()], "cam-01", now=30.1)), 1)
+
+    def test_ten_seconds_at_ten_fps_produces_one_alert_not_a_hundred(self):
+        fired = []
+        for frame in range(100):
+            fired += self.manager.submit([weapon_event()], "cam-01", now=frame * 0.1)
+        self.assertEqual(len(fired), 1)
+
+    def test_cooldown_remaining_is_reported(self):
+        self.manager.submit([weapon_event()], "cam-01", now=100.0)
+        self.assertAlmostEqual(
+            self.manager.cooldown_remaining("cam-01", "weapon_detected", now=110.0), 20.0
+        )
+
+
+class SelectionTests(unittest.TestCase):
+    def test_unconfigured_events_are_ignored(self):
+        manager = AlertManager(rules=[
+            AlertRule(event="weapon_detected", min_consecutive_frames=1)
+        ])
+        loiter = Event(type="loitering", camera_id="cam-01", detail="", at=0.0)
+        self.assertEqual(manager.submit([loiter], "cam-01", now=0.0), [])
+
+    def test_highest_confidence_instance_wins(self):
+        manager = AlertManager(rules=[
+            AlertRule(event="weapon_detected", min_consecutive_frames=1)
+        ])
+        events = [
+            Event("weapon_detected", "cam-01", "low", 0.0,
+                  detections=(_D(0.30),)),
+            Event("weapon_detected", "cam-01", "high", 0.0,
+                  detections=(_D(0.95),)),
+        ]
+        fired = manager.submit(events, "cam-01", now=0.0)
+        self.assertEqual(fired[0].detail, "high")
+
+    def test_snapshot_is_only_taken_when_an_alert_fires(self):
+        calls = []
+        store = _RecordingStore()
+        manager = AlertManager(
+            rules=[AlertRule(event="weapon_detected", min_consecutive_frames=2)],
+            store=store,
+        )
+
+        def snapshot():
+            calls.append(1)
+            return b"jpeg"
+
+        manager.submit([weapon_event()], "cam-01", now=0.0, snapshot=snapshot)
+        self.assertEqual(calls, [])          # debounced, no encode
+        manager.submit([weapon_event()], "cam-01", now=0.1, snapshot=snapshot)
+        self.assertEqual(len(calls), 1)      # fired, encoded once
+        self.assertEqual(store.records[0]["snapshot_bytes"], b"jpeg")
+
+
+class DispatchTests(unittest.TestCase):
+    def test_alerts_reach_their_channels(self):
+        channel = RecordingChannel()
+        manager = AlertManager(
+            rules=[AlertRule(event="weapon_detected", min_consecutive_frames=1,
+                             channels=("recording",))],
+            channels={"recording": channel},
+        )
+        manager.start()
+        try:
+            manager.submit([weapon_event()], "cam-01", now=0.0)
+            deadline = time.time() + 2
+            while not channel.sent and time.time() < deadline:
+                time.sleep(0.01)
+        finally:
+            manager.stop()
+        self.assertEqual(len(channel.sent), 1)
+        self.assertEqual(channel.sent[0].camera_id, "cam-01")
+
+    def test_a_failing_channel_does_not_stop_the_others(self):
+        good = RecordingChannel()
+        manager = AlertManager(
+            rules=[AlertRule(event="weapon_detected", min_consecutive_frames=1,
+                             channels=("exploding", "recording"))],
+            channels={"exploding": ExplodingChannel(), "recording": good},
+        )
+        manager.start()
+        try:
+            manager.submit([weapon_event()], "cam-01", now=0.0)
+            deadline = time.time() + 2
+            while not good.sent and time.time() < deadline:
+                time.sleep(0.01)
+        finally:
+            manager.stop()
+        self.assertEqual(len(good.sent), 1)
+
+    def test_submit_returns_immediately_even_with_a_slow_channel(self):
+        class SlowChannel:
+            def send(self, alert):
+                time.sleep(1.0)
+
+        manager = AlertManager(
+            rules=[AlertRule(event="weapon_detected", min_consecutive_frames=1,
+                             channels=("slow",))],
+            channels={"slow": SlowChannel()},
+        )
+        manager.start()
+        try:
+            started = time.perf_counter()
+            manager.submit([weapon_event()], "cam-01", now=0.0)
+            elapsed = time.perf_counter() - started
+        finally:
+            manager.stop(timeout=2)
+        # The old code slept 1s inline on every alerting frame.
+        self.assertLess(elapsed, 0.2)
+
+
+class _D:
+    def __init__(self, confidence):
+        self.confidence = confidence
+
+
+class _RecordingStore:
+    def __init__(self):
+        self.records = []
+
+    def record(self, **kwargs):
+        self.records.append(kwargs)
+        return len(self.records)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+==============================================================================
+FILE: tests/test_detectors.py
+74 lines
+==============================================================================
+
+"""Per-class confidence thresholds, exercised without loading a model."""
+
+import unittest
+
+from surveillance.config import DetectorConfig, load_config
+from surveillance.detectors import DetectorBundle, Detection
+
+
+class ThresholdTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = DetectorConfig(
+            id="fire", weights="weights_fire/best.pt", conf=0.50,
+            class_conf=(("fire", 0.50), ("smoke", 0.70)),
+        )
+        self.bundle = DetectorBundle([self.cfg])
+
+    def test_class_specific_threshold_is_used(self):
+        self.assertAlmostEqual(self.bundle.threshold_for(self.cfg, "fire"), 0.50)
+        self.assertAlmostEqual(self.bundle.threshold_for(self.cfg, "smoke"), 0.70)
+
+    def test_label_matching_is_case_insensitive(self):
+        self.assertAlmostEqual(self.bundle.threshold_for(self.cfg, "SMOKE"), 0.70)
+
+    def test_unlisted_class_falls_back_to_the_base_threshold(self):
+        self.assertAlmostEqual(self.bundle.threshold_for(self.cfg, "steam"), 0.50)
+
+    def test_inference_floor_is_the_lowest_threshold_needed(self):
+        # Must run low enough that no class is dropped before its own
+        # threshold is applied.
+        self.assertAlmostEqual(self.bundle._inference_floor(self.cfg), 0.50)
+
+        low = DetectorConfig(id="x", weights="w.pt", conf=0.60,
+                             class_conf=(("fire", 0.35),))
+        self.assertAlmostEqual(DetectorBundle([low])._inference_floor(low), 0.35)
+
+    def test_a_detector_without_overrides_is_unaffected(self):
+        plain = DetectorConfig(id="weapon", weights="weights_gun/best.pt", conf=0.4)
+        bundle = DetectorBundle([plain])
+        self.assertAlmostEqual(bundle.threshold_for(plain, "Handgun"), 0.4)
+        self.assertAlmostEqual(bundle._inference_floor(plain), 0.4)
+
+    def test_a_dashboard_override_still_applies_to_unlisted_classes(self):
+        self.bundle.set_confidence("fire", 0.65)
+        self.assertAlmostEqual(self.bundle.threshold_for(self.cfg, "steam"), 0.65)
+
+
+class ShippedConfigTests(unittest.TestCase):
+    def test_smoke_is_held_stricter_than_fire(self):
+        fire = load_config(load_env=False).detector("fire")
+        thresholds = fire.class_conf_map
+        self.assertIn("smoke", thresholds)
+        self.assertGreater(thresholds["smoke"], thresholds.get("fire", fire.conf),
+                           "smoke validates far worse than fire")
+
+
+class DetectionGeometryTests(unittest.TestCase):
+    def test_iou_and_area(self):
+        a = Detection("d", "x", 0.9, (0, 0, 10, 10))
+        b = Detection("d", "x", 0.9, (5, 0, 15, 10))
+        self.assertEqual(a.area, 100)
+        self.assertAlmostEqual(a.iou(b), 50 / 150)
+
+    def test_disjoint_boxes_have_zero_iou(self):
+        a = Detection("d", "x", 0.9, (0, 0, 10, 10))
+        b = Detection("d", "x", 0.9, (50, 50, 60, 60))
+        self.assertEqual(a.iou(b), 0.0)
+
+    def test_centroid(self):
+        self.assertEqual(Detection("d", "x", 0.9, (0, 0, 10, 20)).centroid, (5.0, 10.0))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+==============================================================================
+FILE: tests/test_storage.py
+130 lines
+==============================================================================
+
+"""Event log persistence and snapshot retention."""
+
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from surveillance.config import StorageConfig
+from surveillance.storage import EventStore
+
+
+class StoreTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = EventStore(StorageConfig(retention_days=30), root=self.root)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def add(self, event_type="weapon_detected", severity="critical", at=None,
+            snapshot=None, camera_id="cam-01"):
+        return self.store.record(
+            camera_id=camera_id, event_type=event_type, severity=severity,
+            detail="test", confidence=0.9, at=at, snapshot_bytes=snapshot,
+        )
+
+
+class RecordAndReadTests(StoreTestCase):
+    def test_record_returns_an_id_and_is_readable(self):
+        alert_id = self.add()
+        self.assertGreater(alert_id, 0)
+        recent = self.store.recent()
+        self.assertEqual(len(recent), 1)
+        self.assertEqual(recent[0].event_type, "weapon_detected")
+        self.assertFalse(recent[0].acknowledged)
+
+    def test_newest_first(self):
+        self.add(event_type="first", at=100.0)
+        self.add(event_type="second", at=200.0)
+        self.assertEqual([a.event_type for a in self.store.recent()],
+                         ["second", "first"])
+
+    def test_filter_by_camera_and_severity(self):
+        self.add(camera_id="cam-01", severity="critical")
+        self.add(camera_id="cam-02", severity="warning")
+        self.assertEqual(len(self.store.recent(camera_id="cam-02")), 1)
+        self.assertEqual(len(self.store.recent(severity="critical")), 1)
+        self.assertEqual(len(self.store.recent(camera_id="cam-01",
+                                               severity="warning")), 0)
+
+    def test_limit_is_respected(self):
+        for _ in range(10):
+            self.add()
+        self.assertEqual(len(self.store.recent(limit=3)), 3)
+
+    def test_counts(self):
+        self.add(severity="critical", event_type="weapon_detected")
+        self.add(severity="critical", event_type="weapon_detected")
+        self.add(severity="warning", event_type="loitering")
+        self.assertEqual(self.store.counts_by_severity(),
+                         {"critical": 2, "warning": 1})
+        self.assertEqual(self.store.counts_by_event()["weapon_detected"], 2)
+
+    def test_acknowledgement(self):
+        alert_id = self.add()
+        self.assertEqual(self.store.unacknowledged_count(), 1)
+        self.store.acknowledge(alert_id)
+        self.assertEqual(self.store.unacknowledged_count(), 0)
+        self.assertTrue(self.store.recent()[0].acknowledged)
+
+
+class SnapshotTests(StoreTestCase):
+    def test_snapshot_is_written_and_linked(self):
+        self.add(snapshot=b"\xff\xd8fake-jpeg")
+        record = self.store.recent()[0]
+        self.assertTrue(record.snapshot)
+        self.assertTrue((self.store.snapshot_dir / record.snapshot).exists())
+
+    def test_no_snapshot_means_no_file(self):
+        self.add(snapshot=None)
+        self.assertEqual(self.store.recent()[0].snapshot, "")
+        self.assertEqual(list(self.store.snapshot_dir.glob("*.jpg")), [])
+
+    def test_snapshots_can_be_disabled_entirely(self):
+        store = EventStore(
+            StorageConfig(save_snapshots=False, db_path="data/off.db"), root=self.root
+        )
+        store.record(camera_id="cam-01", event_type="x", severity="warning",
+                     detail="", confidence=0.5, snapshot_bytes=b"jpeg")
+        self.assertEqual(store.recent()[0].snapshot, "")
+
+
+class RetentionTests(StoreTestCase):
+    def test_expired_rows_and_files_are_purged(self):
+        now = time.time()
+        expired_id = self.add(at=now - 40 * 86400, snapshot=b"old")   # beyond 30 days
+        kept_id = self.add(at=now - 1 * 86400, snapshot=b"new")       # inside the window
+        by_id = {a.id: a for a in self.store.recent()}
+        expired_file = self.store.snapshot_dir / by_id[expired_id].snapshot
+        kept_file = self.store.snapshot_dir / by_id[kept_id].snapshot
+        self.assertTrue(expired_file.exists() and kept_file.exists())
+
+        removed = self.store.purge_expired(now=now)
+
+        self.assertEqual(removed, 1)
+        self.assertEqual([a.id for a in self.store.recent()], [kept_id])
+        self.assertFalse(expired_file.exists(), "expired snapshot was not deleted")
+        self.assertTrue(kept_file.exists(), "in-window snapshot must survive")
+
+    def test_retention_can_be_switched_off(self):
+        store = EventStore(
+            StorageConfig(retention_days=0, db_path="data/keep.db"), root=self.root
+        )
+        store.record(camera_id="c", event_type="x", severity="warning",
+                     detail="", confidence=0.1, at=time.time() - 9999 * 86400)
+        self.assertEqual(store.purge_expired(), 0)
+        self.assertEqual(len(store.recent()), 1)
+
+    def test_purge_survives_an_already_deleted_snapshot(self):
+        now = time.time()
+        self.add(at=now - 60 * 86400, snapshot=b"gone")
+        for path in self.store.snapshot_dir.glob("*.jpg"):
+            path.unlink()
+        self.assertEqual(self.store.purge_expired(now=now), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+==============================================================================
+FILE: tests/test_config.py
+162 lines
+==============================================================================
+
+"""Config loading, and the guarantee that no secret lives in a file."""
+
+import unittest
+from pathlib import Path
+
+import yaml
+
+from surveillance.config import (
+    PROJECT_ROOT,
+    AppConfig,
+    EmailConfig,
+    WebConfig,
+    load_config,
+)
+from surveillance.geometry import centre_offset, clamp_text_origin, fit_size, grid_shape
+
+
+class ShippedConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.config = load_config(load_env=False)
+
+    def test_it_loads(self):
+        self.assertIsInstance(self.config, AppConfig)
+
+    def test_every_enabled_detector_has_weights_on_disk(self):
+        for detector in self.config.enabled_detectors:
+            path = PROJECT_ROOT / detector.weights
+            self.assertTrue(path.exists(), "missing weights: " + detector.weights)
+
+    def test_detectors_use_the_best_checkpoint_not_the_last(self):
+        for detector in self.config.detectors:
+            self.assertTrue(detector.weights.endswith("best.pt"), detector.weights)
+
+    def test_at_least_one_camera_is_enabled(self):
+        self.assertTrue(self.config.enabled_cameras)
+
+    def test_every_rule_targets_a_known_event(self):
+        known = {"weapon_detected", "armed_person", "fire_detected",
+                 "smoke_detected", "loitering"}
+        for rule in self.config.rules:
+            self.assertIn(rule.event, known)
+
+    def test_every_rule_debounces(self):
+        for rule in self.config.rules:
+            self.assertGreaterEqual(rule.min_consecutive_frames, 1)
+            self.assertGreater(rule.cooldown_seconds, 0)
+
+    def test_fire_is_held_to_a_stricter_threshold(self):
+        # Precision 0.537 - must not run at the 0.25 library default.
+        fire = self.config.detector("fire")
+        self.assertIsNotNone(fire)
+        self.assertGreaterEqual(fire.conf, 0.5)
+
+    def test_a_network_camera_is_recognised_as_one(self):
+        network = [c for c in self.config.cameras if c.is_network_source]
+        self.assertTrue(network, "config should demonstrate a Wi-Fi/RTSP source")
+
+
+class SecretHygieneTests(unittest.TestCase):
+    def test_config_yaml_declares_no_credential_keys(self):
+        # Comments may mention secrets; no key may hold one.
+        raw = (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8")
+        keys = []
+        for line in raw.splitlines():
+            line = line.split("#", 1)[0].strip().lstrip("- ")
+            if ":" in line:
+                keys.append(line.split(":", 1)[0].strip().lower())
+        for smell in ("password", "passwd", "api_key", "apikey", "secret",
+                      "token", "credential"):
+            self.assertNotIn(smell, keys, "config.yaml must never carry secrets")
+
+    def test_no_tracked_python_file_hardcodes_an_smtp_login(self):
+        offenders = []
+        for path in PROJECT_ROOT.rglob("*.py"):
+            if any(part in {"venv", ".venv", "__pycache__"} for part in path.parts):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if ".login(" in text and "self.config.username" not in text:
+                offenders.append(str(path.relative_to(PROJECT_ROOT)))
+        self.assertEqual(offenders, [])
+
+    def test_env_is_ignored_by_git(self):
+        ignored = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn(".env", ignored)
+
+    def test_email_is_disabled_when_the_environment_is_empty(self):
+        config = EmailConfig.from_env(env={})
+        self.assertFalse(config.is_configured)
+
+    def test_email_reads_the_environment(self):
+        config = EmailConfig.from_env(env={
+            "SSS_SMTP_HOST": "smtp.example.com",
+            "SSS_SMTP_USER": "alerts@example.com",
+            "SSS_SMTP_PASSWORD": "secret",
+            "SSS_ALERT_RECIPIENTS": "a@example.com, b@example.com",
+        })
+        self.assertTrue(config.is_configured)
+        self.assertEqual(config.recipients, ("a@example.com", "b@example.com"))
+        self.assertEqual(config.sender, "alerts@example.com")
+
+    def test_password_is_not_in_the_repr(self):
+        config = EmailConfig(host="h", username="u", password="hunter2",
+                             recipients=("x@y.z",))
+        self.assertNotIn("hunter2", repr(config))
+
+
+class EnvOverrideTests(unittest.TestCase):
+    def test_web_host_and_port_come_from_the_environment(self):
+        config = WebConfig.from_env(WebConfig(), env={
+            "SSS_WEB_HOST": "0.0.0.0", "SSS_WEB_PORT": "9001"
+        })
+        self.assertEqual((config.host, config.port), ("0.0.0.0", 9001))
+
+    def test_a_bad_port_falls_back_to_the_default(self):
+        config = WebConfig.from_env(WebConfig(port=8000), env={"SSS_WEB_PORT": "abc"})
+        self.assertEqual(config.port, 8000)
+
+
+class GeometryTests(unittest.TestCase):
+    def test_aspect_ratio_is_preserved(self):
+        # A 4:3 frame into a 16:9 panel must letterbox, not stretch.
+        width, height = fit_size(640, 480, 1280, 720)
+        self.assertEqual((width, height), (960, 720))
+        self.assertAlmostEqual(width / height, 640 / 480, places=2)
+
+    def test_it_fits_inside_the_box(self):
+        for box in ((1920, 1080), (300, 900), (100, 100)):
+            width, height = fit_size(640, 480, *box)
+            self.assertLessEqual(width, box[0])
+            self.assertLessEqual(height, box[1])
+
+    def test_degenerate_input_is_handled(self):
+        self.assertEqual(fit_size(0, 480, 100, 100), (0, 0))
+        self.assertEqual(fit_size(640, 480, 0, 100), (0, 0))
+
+    def test_centring(self):
+        self.assertEqual(centre_offset(960, 720, 1280, 720), (160, 0))
+
+    def test_grid_shapes(self):
+        self.assertEqual(grid_shape(1), (1, 1))
+        self.assertEqual(grid_shape(2), (1, 2))
+        self.assertEqual(grid_shape(4), (2, 2))
+        self.assertEqual(grid_shape(5), (2, 3))
+        self.assertEqual(grid_shape(0), (0, 0))
+
+    def test_text_origin_is_pushed_inside_the_frame(self):
+        x, y = clamp_text_origin(0, 0, text_height=12)
+        self.assertGreater(x, 0)
+        self.assertGreaterEqual(y, 12)
+
+
+class YamlSanityTests(unittest.TestCase):
+    def test_config_yaml_is_valid_yaml(self):
+        raw = yaml.safe_load(Path(PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn("cameras", raw)
+        self.assertIn("detectors", raw)
+        self.assertIn("rules", raw)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+==============================================================================
+FILE: tests/test_web.py
+204 lines
+==============================================================================
+
+"""Dashboard routes, against a stubbed service - no camera or OpenCV needed."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from surveillance.alerts import AlertManager
+from surveillance.config import AlertRule, AppConfig, CameraConfig, DetectorConfig, StorageConfig
+from surveillance.storage import EventStore
+from surveillance.web import create_app
+
+
+class StubDetectors:
+    def __init__(self):
+        self._conf = {"weapon": 0.4, "fire": 0.5}
+
+    def confidence(self, detector_id):
+        return self._conf.get(detector_id, 0.4)
+
+    def set_confidence(self, detector_id, value):
+        self._conf[detector_id] = float(value)
+        return self._conf[detector_id]
+
+
+class StubService:
+    def __init__(self, alerts, store):
+        self.detectors = StubDetectors()
+        self.alerts = alerts
+        self.store = store
+
+    def buffer(self, camera_id):
+        return None if camera_id != "cam-01" else StubBuffer()
+
+    @property
+    def status(self):
+        return {
+            "uptime_seconds": 12.0,
+            "unacknowledged": self.store.unacknowledged_count(),
+            "cameras": [{
+                "id": "cam-01", "name": "Primary USB camera", "source": "0",
+                "network": False, "live": True, "fps": 9.4, "frames": 812,
+                "tracks": 2, "error": "",
+            }],
+        }
+
+
+class StubBuffer:
+    def wait_for_frame(self, timeout=2.0):
+        return b"\xff\xd8\xff\xd9"
+
+
+class WebTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.config = AppConfig(
+            cameras=(CameraConfig(id="cam-01", name="Primary USB camera", source=0),),
+            detectors=(
+                DetectorConfig(id="weapon", weights="weights_gun/best.pt", conf=0.40),
+                DetectorConfig(id="fire", weights="weights_fire/best.pt", conf=0.50),
+            ),
+            rules=(
+                AlertRule(event="weapon_detected", severity="critical",
+                          cooldown_seconds=30, min_consecutive_frames=2,
+                          channels=("desktop", "email")),
+                AlertRule(event="loitering", severity="warning",
+                          cooldown_seconds=120, min_consecutive_frames=1,
+                          channels=("desktop",)),
+            ),
+            storage=StorageConfig(),
+        )
+        self.store = EventStore(self.config.storage, root=self.root)
+        self.alerts = AlertManager(rules=self.config.rules, store=self.store)
+        self.service = StubService(self.alerts, self.store)
+        app = create_app(self.service, self.store, self.config)
+        app.config.update(TESTING=True)
+        self.client = app.test_client()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def seed(self, **kwargs):
+        params = dict(camera_id="cam-01", event_type="weapon_detected",
+                      severity="critical", detail="Handgun (81%)", confidence=0.81)
+        params.update(kwargs)
+        return self.store.record(**params)
+
+
+class PageTests(WebTestCase):
+    def test_dashboard_renders(self):
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Primary USB camera", response.data)
+
+    def test_dashboard_shows_logged_alerts(self):
+        self.seed()
+        response = self.client.get("/")
+        self.assertIn(b"Handgun (81%)", response.data)
+        self.assertIn(b"weapon detected", response.data)
+
+    def test_dashboard_renders_with_an_empty_log(self):
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Nothing logged yet", response.data)
+
+    def test_event_log_renders(self):
+        self.seed()
+        response = self.client.get("/events")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Event log", response.data)
+
+    def test_event_log_filters_by_severity(self):
+        self.seed(severity="critical", detail="critical one")
+        self.seed(severity="warning", event_type="loitering", detail="warning one")
+        response = self.client.get("/events?severity=warning")
+        self.assertIn(b"warning one", response.data)
+        self.assertNotIn(b"critical one", response.data)
+
+    def test_event_log_filters_by_camera(self):
+        self.seed(camera_id="cam-01", detail="on one")
+        self.seed(camera_id="cam-02", detail="on two")
+        response = self.client.get("/events?camera=cam-02")
+        self.assertIn(b"on two", response.data)
+        self.assertNotIn(b"on one", response.data)
+
+    def test_settings_renders_and_shows_active_thresholds(self):
+        response = self.client.get("/settings")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"0.50", response.data)      # fire threshold
+        self.assertIn(b"not configured", response.data)  # email channel is off
+
+
+class ActionTests(WebTestCase):
+    def test_acknowledging_an_alert(self):
+        alert_id = self.seed()
+        self.assertEqual(self.store.unacknowledged_count(), 1)
+        response = self.client.post("/alerts/{}/ack".format(alert_id))
+        self.assertIn(response.status_code, (302, 303))
+        self.assertEqual(self.store.unacknowledged_count(), 0)
+
+    def test_acknowledging_via_json(self):
+        alert_id = self.seed()
+        response = self.client.post(
+            "/alerts/{}/ack".format(alert_id),
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["ok"])
+
+    def test_settings_updates_a_detector_threshold(self):
+        self.client.post("/settings", data={"conf_fire": "0.65"})
+        self.assertAlmostEqual(self.service.detectors.confidence("fire"), 0.65)
+
+    def test_settings_updates_an_alert_rule(self):
+        self.client.post("/settings", data={
+            "cooldown_weapon_detected": "90", "frames_weapon_detected": "5"
+        })
+        rule = self.alerts.rules["weapon_detected"]
+        self.assertEqual(rule.cooldown_seconds, 90)
+        self.assertEqual(rule.min_consecutive_frames, 5)
+
+    def test_settings_ignores_a_nonsense_threshold(self):
+        before = self.service.detectors.confidence("fire")
+        self.client.post("/settings", data={"conf_fire": "not-a-number"})
+        self.assertEqual(self.service.detectors.confidence("fire"), before)
+
+
+class ApiTests(WebTestCase):
+    def test_status_endpoint(self):
+        payload = self.client.get("/api/status").get_json()
+        self.assertEqual(payload["cameras"][0]["id"], "cam-01")
+
+    def test_alerts_endpoint(self):
+        self.seed()
+        payload = self.client.get("/api/alerts").get_json()
+        self.assertEqual(len(payload), 1)
+        self.assertEqual(payload[0]["event"], "weapon_detected")
+        self.assertAlmostEqual(payload[0]["confidence"], 0.81)
+
+
+class MediaTests(WebTestCase):
+    def test_stream_for_an_unknown_camera_is_404(self):
+        self.assertEqual(self.client.get("/stream/nope").status_code, 404)
+
+    def test_snapshot_serves_a_stored_file(self):
+        self.seed()
+        self.store.record(camera_id="cam-01", event_type="weapon_detected",
+                          severity="critical", detail="x", confidence=0.9,
+                          snapshot_bytes=b"\xff\xd8jpeg-bytes")
+        name = [a.snapshot for a in self.store.recent() if a.snapshot][0]
+        response = self.client.get("/snapshot/" + name)
+        self.assertEqual(response.status_code, 200)
+        response.close()   # the test client holds the file open otherwise
+
+    def test_snapshot_cannot_escape_its_directory(self):
+        for attempt in ("../../config.yaml", "..%2f..%2fconfig.yaml"):
+            response = self.client.get("/snapshot/" + attempt)
+            self.assertIn(response.status_code, (400, 403, 404),
+                          "path traversal was not blocked: " + attempt)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+==============================================================================
+FILE: tools/evaluate.py
+231 lines
+==============================================================================
+
+#!/usr/bin/env python3
+"""Evaluation for the report.
+
+    python tools/evaluate.py --validate --data path/to/test_data.yaml
+    python tools/evaluate.py --benchmark --iterations 100
+    python tools/evaluate.py --confusion --images imgs/
+
+--validate wants a *test* split; the numbers in the checkpoints are validation
+numbers and cannot be quoted as held-out performance. Results land in
+docs/results/ as CSV and JSON.
+"""
+
+import argparse
+import csv
+import json
+import statistics
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from surveillance.config import PROJECT_ROOT, load_config  # noqa: E402
+
+RESULTS_DIR = PROJECT_ROOT / "docs" / "results"
+
+
+def _write(name, rows, fieldnames):
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    csv_path = RESULTS_DIR / (name + ".csv")
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    (RESULTS_DIR / (name + ".json")).write_text(
+        json.dumps(rows, indent=2), encoding="utf-8"
+    )
+    print("\nwrote {} and {}".format(csv_path.name, name + ".json"))
+    print("  -> {}".format(RESULTS_DIR))
+
+
+def validate(config, data_yaml, split="test", imgsz=640):
+    """Evaluate every enabled detector on a dataset split."""
+    from ultralytics import YOLO
+
+    rows = []
+    print("Validating on {} (split: {})\n".format(data_yaml, split))
+    header = "{:<10} {:>10} {:>10} {:>10} {:>12} {:>8}".format(
+        "detector", "precision", "recall", "mAP@50", "mAP@50-95", "images")
+    print(header)
+    print("-" * len(header))
+
+    for detector in config.enabled_detectors:
+        model = YOLO(str(PROJECT_ROOT / detector.weights))
+        metrics = model.val(data=data_yaml, split=split, imgsz=imgsz, verbose=False)
+        box = metrics.box
+        row = {
+            "detector": detector.id,
+            "weights": detector.weights,
+            "split": split,
+            "precision": round(float(box.mp), 4),
+            "recall": round(float(box.mr), 4),
+            "mAP50": round(float(box.map50), 4),
+            "mAP50_95": round(float(box.map), 4),
+            "images": int(getattr(metrics, "seen", 0) or 0),
+        }
+        rows.append(row)
+        print("{:<10} {:>10.4f} {:>10.4f} {:>10.4f} {:>12.4f} {:>8}".format(
+            row["detector"], row["precision"], row["recall"],
+            row["mAP50"], row["mAP50_95"], row["images"]))
+
+    _write("held_out_metrics", rows,
+           ["detector", "weights", "split", "precision", "recall",
+            "mAP50", "mAP50_95", "images"])
+    return rows
+
+
+def benchmark(config, iterations=50, size=(480, 640)):
+    """Measure inference latency per detector and for the full bundle."""
+    import numpy as np
+
+    from surveillance.detectors import DetectorBundle
+
+    bundle = DetectorBundle(config.enabled_detectors)
+    bundle.load()
+
+    rng = np.random.default_rng(0)
+    frame = rng.integers(0, 255, (size[0], size[1], 3), dtype=np.uint8)
+
+    print("Warming up...")
+    for _ in range(5):
+        bundle.detect(frame)
+
+    print("Benchmarking {} iterations at {}x{}\n".format(iterations, size[1], size[0]))
+    per_detector = {d.id: [] for d in config.enabled_detectors}
+    totals = []
+
+    for _ in range(iterations):
+        started = time.perf_counter()
+        _, timings = bundle.detect(frame)
+        totals.append((time.perf_counter() - started) * 1000.0)
+        for detector_id, elapsed in timings.items():
+            per_detector[detector_id].append(elapsed)
+
+    rows = []
+    header = "{:<12} {:>10} {:>10} {:>10} {:>10}".format(
+        "stage", "mean ms", "median", "p95", "max fps")
+    print(header)
+    print("-" * len(header))
+
+    for name, samples in list(per_detector.items()) + [("END-TO-END", totals)]:
+        if not samples:
+            continue
+        ordered = sorted(samples)
+        p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
+        mean = statistics.mean(samples)
+        row = {
+            "stage": name,
+            "mean_ms": round(mean, 2),
+            "median_ms": round(statistics.median(samples), 2),
+            "p95_ms": round(p95, 2),
+            "max_fps": round(1000.0 / mean, 1) if mean else 0.0,
+            "iterations": len(samples),
+        }
+        rows.append(row)
+        print("{:<12} {:>10.2f} {:>10.2f} {:>10.2f} {:>10.1f}".format(
+            row["stage"], row["mean_ms"], row["median_ms"],
+            row["p95_ms"], row["max_fps"]))
+
+    print("\nNote: the three detectors run in sequence, so end-to-end latency is")
+    print("roughly their sum. This is the cost of three single-purpose models")
+    print("rather than one multi-class model.")
+
+    _write("latency_benchmark", rows,
+           ["stage", "mean_ms", "median_ms", "p95_ms", "max_fps", "iterations"])
+    return rows
+
+
+def confusion(config, image_dir):
+    """Report what every detector fires on across a folder of images."""
+    import cv2
+
+    from surveillance.detectors import DetectorBundle
+
+    image_dir = Path(image_dir)
+    patterns = ("*.jpg", "*.jpeg", "*.png", "*.webp", "*.bmp")
+    images = sorted(p for pattern in patterns for p in image_dir.glob(pattern))
+    if not images:
+        print("no images found in {}".format(image_dir))
+        return []
+
+    bundle = DetectorBundle(config.enabled_detectors)
+    bundle.load()
+
+    rows = []
+    print("Scanning {} image(s) in {}\n".format(len(images), image_dir))
+    for path in images:
+        frame = cv2.imread(str(path))
+        if frame is None:
+            print("  skipped unreadable file: {}".format(path.name))
+            continue
+
+        detections, _ = bundle.detect(frame)
+        by_detector = {}
+        for detection in detections:
+            best = by_detector.get(detection.detector)
+            if best is None or detection.confidence > best.confidence:
+                by_detector[detection.detector] = detection
+
+        row = {"image": path.name, "detectors_fired": len(by_detector)}
+        for detector in config.enabled_detectors:
+            hit = by_detector.get(detector.id)
+            row[detector.id + "_label"] = hit.label if hit else ""
+            row[detector.id + "_conf"] = round(hit.confidence, 3) if hit else 0.0
+        rows.append(row)
+
+        summary = ", ".join(
+            "{}={} {:.0%}".format(d, h.label, h.confidence)
+            for d, h in sorted(by_detector.items())
+        ) or "nothing"
+        flag = "  <-- MULTIPLE DETECTORS" if len(by_detector) > 1 else ""
+        print("  {:<44} {}{}".format(path.name[:44], summary, flag))
+
+    multiple = [r for r in rows if r["detectors_fired"] > 1]
+    print("\n{} of {} image(s) fired more than one detector.".format(
+        len(multiple), len(rows)))
+    if multiple:
+        print("Each is a candidate cross-model false positive and belongs in the")
+        print("report's error analysis, not just in the summary metrics.")
+
+    fieldnames = ["image", "detectors_fired"]
+    for detector in config.enabled_detectors:
+        fieldnames += [detector.id + "_label", detector.id + "_conf"]
+    _write("cross_model_confusion", rows, fieldnames)
+    return rows
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", default=None)
+    parser.add_argument("--validate", action="store_true")
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--confusion", action="store_true")
+    parser.add_argument("--data", help="dataset yaml for --validate")
+    parser.add_argument("--split", default="test", choices=["train", "val", "test"])
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--iterations", type=int, default=50)
+    parser.add_argument("--images", default="imgs", help="image folder for --confusion")
+    args = parser.parse_args(argv)
+
+    if not (args.validate or args.benchmark or args.confusion):
+        parser.error("choose at least one of --validate, --benchmark, --confusion")
+
+    config = load_config(args.config)
+
+    if args.validate:
+        if not args.data:
+            parser.error("--validate needs --data path/to/data.yaml")
+        validate(config, args.data, args.split, args.imgsz)
+    if args.benchmark:
+        benchmark(config, args.iterations)
+    if args.confusion:
+        confusion(config, args.images)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+==============================================================================
+FILE: tools/inspect_models.py
+187 lines
+==============================================================================
+
+#!/usr/bin/env python3
+"""Training provenance read straight out of the .pt files.
+
+    python tools/inspect_models.py [--json]
+
+A checkpoint is a zip around a pickle, so this walks it with a restricted
+unpickler that stubs every tensor. No torch needed.
+"""
+
+import argparse
+import io
+import json
+import pickle
+import sys
+import zipfile
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+INTERESTING_ARGS = (
+    "model", "data", "epochs", "batch", "imgsz", "optimizer", "lr0",
+    "pretrained", "seed", "device", "workers",
+)
+
+
+class _Stub:
+    """Stands in for every torch object encountered while unpickling."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __call__(self, *args, **kwargs):
+        return _Stub()
+
+    def __setstate__(self, state):
+        self._state = state
+
+    def __repr__(self):
+        return "<stub>"
+
+
+class _RestrictedUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module == "collections" and name == "OrderedDict":
+            return dict
+        if module in ("builtins", "__builtin__") and name == "set":
+            return set
+        return _Stub
+
+    def persistent_load(self, pid):
+        return "<storage>"
+
+
+def read_checkpoint(path):
+    archive = zipfile.ZipFile(path)
+    entry = next(n for n in archive.namelist() if n.endswith("data.pkl"))
+    return _RestrictedUnpickler(io.BytesIO(archive.read(entry))).load()
+
+
+def describe(path):
+    """Return a provenance record for one checkpoint."""
+    checkpoint = read_checkpoint(path)
+    model_state = getattr(checkpoint.get("model"), "_state", {}) or {}
+    args = checkpoint.get("train_args") or model_state.get("args") or {}
+    metrics = checkpoint.get("train_metrics") or {}
+    results = checkpoint.get("train_results") or {}
+
+    final_epoch = {}
+    if isinstance(results, dict):
+        for key, series in results.items():
+            if isinstance(series, list) and series:
+                final_epoch[key] = series[-1]
+
+    names = model_state.get("names") or {}
+    data_path = args.get("data", "")
+
+    return {
+        "weights": str(Path(path).relative_to(PROJECT_ROOT)),
+        "size_mb": round(Path(path).stat().st_size / (1024 * 1024), 2),
+        "trained_on": checkpoint.get("date", ""),
+        "ultralytics_version": checkpoint.get("version", ""),
+        "architecture": args.get("model", ""),
+        "classes": {int(k): v for k, v in names.items()} if names else {},
+        "num_classes": model_state.get("nc", len(names)),
+        "dataset_yaml": data_path,
+        "trained_in_cloud": "/content/" in str(data_path),
+        "hyperparameters": {k: args.get(k) for k in INTERESTING_ARGS if k in args},
+        "saved_epoch_metrics": {
+            "precision": metrics.get("metrics/precision(B)"),
+            "recall": metrics.get("metrics/recall(B)"),
+            "mAP50": metrics.get("metrics/mAP50(B)"),
+            "mAP50_95": metrics.get("metrics/mAP50-95(B)"),
+            "fitness": metrics.get("fitness"),
+        },
+        "final_epoch_metrics": {
+            "epoch": final_epoch.get("epoch"),
+            "precision": final_epoch.get("metrics/precision(B)"),
+            "recall": final_epoch.get("metrics/recall(B)"),
+            "mAP50": final_epoch.get("metrics/mAP50(B)"),
+            "mAP50_95": final_epoch.get("metrics/mAP50-95(B)"),
+        },
+        "training_seconds": final_epoch.get("time"),
+    }
+
+
+def find_checkpoints(root):
+    return sorted(
+        p for p in Path(root).rglob("best.pt")
+        if "venv" not in p.parts and "runs" not in p.parts
+    )
+
+
+def print_report(records):
+    print("Model provenance")
+    print("=" * 78)
+    for record in records:
+        print("\n{}  ({} MB)".format(record["weights"], record["size_mb"]))
+        print("  trained        {} with ultralytics {}".format(
+            record["trained_on"][:19], record["ultralytics_version"]))
+        print("  architecture   {}".format(record["architecture"]))
+        print("  classes        {}".format(
+            ", ".join("{}={}".format(k, v) for k, v in record["classes"].items())
+            or "(unnamed)"))
+        print("  dataset        {}".format(record["dataset_yaml"] or "(not recorded)"))
+        if record["trained_in_cloud"]:
+            print("                 ^ a Google Colab path: this model was NOT "
+                  "trained locally")
+        hyper = record["hyperparameters"]
+        print("  hyperparams    epochs={} batch={} imgsz={} optimizer={} lr0={}".format(
+            hyper.get("epochs"), hyper.get("batch"), hyper.get("imgsz"),
+            hyper.get("optimizer"), hyper.get("lr0")))
+        if record["training_seconds"]:
+            print("  wall clock     {:.0f} s ({:.1f} min)".format(
+                record["training_seconds"], record["training_seconds"] / 60))
+
+        saved = record["saved_epoch_metrics"]
+        final = record["final_epoch_metrics"]
+        print("  {:<14} {:>10} {:>10} {:>10} {:>12}".format(
+            "", "precision", "recall", "mAP@50", "mAP@50-95"))
+        for label, block in (("saved (best)", saved), ("final epoch", final)):
+            if block.get("precision") is None:
+                continue
+            print("  {:<14} {:>10.4f} {:>10.4f} {:>10.4f} {:>12.4f}".format(
+                label, block["precision"], block["recall"],
+                block["mAP50"], block["mAP50_95"]))
+
+        if (saved.get("precision") or 1) < 0.5 and (saved.get("recall") or 0) > 0.95:
+            print("  [!] the saved checkpoint has near-total recall at very low")
+            print("      precision: it fires on almost everything. Ultralytics")
+            print("      picked it on fitness (0.9*mAP50-95 + 0.1*mAP50), which")
+            print("      does not penalise that. Do not quote its mAP as")
+            print("      generalisation performance.")
+
+    print("\n" + "=" * 78)
+    cloud = [r for r in records if r["trained_in_cloud"]]
+    if cloud:
+        print("{} of {} model(s) were trained in Google Colab. Any claim of local"
+              .format(len(cloud), len(records)))
+        print("GPU training is contradicted by these files.")
+    print("\nEvery dataset yaml above must be cited in the report's data")
+    print("collection section with its source, licence, size and splits.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--root", default=str(PROJECT_ROOT))
+    parser.add_argument("--json", action="store_true", help="emit JSON instead")
+    args = parser.parse_args(argv)
+
+    checkpoints = find_checkpoints(args.root)
+    if not checkpoints:
+        print("no best.pt checkpoints found under {}".format(args.root),
+              file=sys.stderr)
+        return 1
+
+    records = [describe(path) for path in checkpoints]
+    if args.json:
+        print(json.dumps(records, indent=2, default=str))
+    else:
+        print_report(records)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+==============================================================================
+FILE: tools/summarise_runs.py
+214 lines
+==============================================================================
+
+#!/usr/bin/env python3
+"""Turns docs/training_runs/ into report-ready tables.
+
+    python tools/summarise_runs.py [--markdown | --json | --write]
+
+"best" uses the same fitness rule Ultralytics does, 0.9*mAP@50-95 + 0.1*mAP@50,
+so the row matches the shipped checkpoint.
+"""
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+RUNS_DIR = PROJECT_ROOT / "docs" / "training_runs"
+RESULTS_DIR = PROJECT_ROOT / "docs" / "results"
+
+METRICS = {
+    "precision": "metrics/precision(B)",
+    "recall": "metrics/recall(B)",
+    "mAP50": "metrics/mAP50(B)",
+    "mAP50_95": "metrics/mAP50-95(B)",
+}
+
+
+def fitness(row):
+    return 0.9 * row["mAP50_95"] + 0.1 * row["mAP50"]
+
+
+def read_args(path):
+    """Tiny flat-YAML reader: the args files are one `key: value` per line."""
+    values = {}
+    if not path.exists():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if ":" not in line or line.lstrip().startswith("#"):
+            continue
+        key, _, value = line.partition(":")
+        values[key.strip()] = value.strip()
+    return values
+
+
+def read_run(directory):
+    csv_path = directory / "results.csv"
+    if not csv_path.exists():
+        return None
+
+    with csv_path.open(encoding="utf-8") as handle:
+        raw = [{k.strip(): v for k, v in row.items() if k} for row in csv.DictReader(handle)]
+
+    epochs = []
+    for row in raw:
+        record = {"epoch": int(float(row.get("epoch", 0) or 0)),
+                  "time": float(row.get("time", 0) or 0)}
+        for name, column in METRICS.items():
+            try:
+                record[name] = float(row.get(column, 0) or 0)
+            except ValueError:
+                record[name] = 0.0
+        epochs.append(record)
+
+    if not epochs:
+        return None
+
+    args = read_args(directory / "args.yaml")
+    best = max(epochs, key=fitness)
+
+    return {
+        "run": directory.name,
+        "architecture": args.get("model", "?"),
+        "dataset": args.get("data", "?"),
+        "epochs": len(epochs),
+        "batch": args.get("batch", "?"),
+        "imgsz": args.get("imgsz", "?"),
+        "optimizer": args.get("optimizer", "?"),
+        "lr0": args.get("lr0", "?"),
+        "seed": args.get("seed", "?"),
+        "wall_clock_s": round(epochs[-1]["time"], 1),
+        "best": {"epoch": best["epoch"], **{k: round(best[k], 4) for k in METRICS}},
+        "final": {"epoch": epochs[-1]["epoch"],
+                  **{k: round(epochs[-1][k], 4) for k in METRICS}},
+        "curve": epochs,
+    }
+
+
+def discover():
+    if not RUNS_DIR.exists():
+        return []
+    return [r for r in (read_run(d) for d in sorted(RUNS_DIR.iterdir()) if d.is_dir()) if r]
+
+
+def print_table(runs):
+    header = "{:<16} {:<12} {:>7} {:>6} {:>10} {:>8} {:>8} {:>10}".format(
+        "run", "architecture", "epochs", "best", "precision", "recall", "mAP@50", "mAP@50-95")
+    print(header)
+    print("-" * len(header))
+    for run in runs:
+        best = run["best"]
+        print("{:<16} {:<12} {:>7} {:>6} {:>10.4f} {:>8.4f} {:>8.4f} {:>10.4f}".format(
+            run["run"], run["architecture"], run["epochs"], best["epoch"],
+            best["precision"], best["recall"], best["mAP50"], best["mAP50_95"]))
+
+
+def print_comparison(runs):
+    """Pair runs that share a dataset but differ in architecture."""
+    by_task = {}
+    for run in runs:
+        task = "fire" if "fire" in run["run"] else "gun" if "gun" in run["run"] else run["run"]
+        by_task.setdefault(task, []).append(run)
+
+    print("\nARCHITECTURE COMPARISON")
+    print("Same dataset, same epochs, same batch size, same seed.\n")
+
+    for task, group in sorted(by_task.items()):
+        if len(group) < 2:
+            continue
+        group.sort(key=lambda r: r["architecture"])
+        baseline = group[0]
+        print("  {} ({} epochs, batch {}, seed {})".format(
+            task, baseline["epochs"], baseline["batch"], baseline["seed"]))
+        header = "    {:<12} {:>10} {:>8} {:>8} {:>10} {:>10}".format(
+            "architecture", "precision", "recall", "mAP@50", "mAP@50-95", "wall clock")
+        print(header)
+        print("    " + "-" * (len(header) - 4))
+        for run in group:
+            best = run["best"]
+            print("    {:<12} {:>10.4f} {:>8.4f} {:>8.4f} {:>10.4f} {:>9.0f}s".format(
+                run["architecture"], best["precision"], best["recall"],
+                best["mAP50"], best["mAP50_95"], run["wall_clock_s"]))
+
+        other = group[1]
+        for metric, label in (("mAP50_95", "mAP@50-95"), ("mAP50", "mAP@50")):
+            a, b = baseline["best"][metric], other["best"][metric]
+            if a == 0:
+                continue
+            delta = (b - a) / a * 100
+            winner = other["architecture"] if b > a else baseline["architecture"]
+            print("    -> {}: {} is ahead by {:.1f}%".format(
+                label, winner, abs(delta)))
+        print()
+
+
+def markdown(runs):
+    lines = ["# Training run comparison", "",
+             "Generated by `tools/summarise_runs.py` from the archived run artefacts",
+             "in `docs/training_runs/`. `best` is the epoch Ultralytics saved as",
+             "`best.pt`, selected on fitness = 0.9·mAP@50-95 + 0.1·mAP@50.", "",
+             "| Run | Architecture | Epochs | Batch | Best epoch | Precision | Recall | mAP@50 | mAP@50-95 | Wall clock |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for run in runs:
+        best = run["best"]
+        lines.append("| {} | `{}` | {} | {} | {} | {:.4f} | {:.4f} | {:.4f} | {:.4f} | {:.0f} s |".format(
+            run["run"], run["architecture"], run["epochs"], run["batch"], best["epoch"],
+            best["precision"], best["recall"], best["mAP50"], best["mAP50_95"],
+            run["wall_clock_s"]))
+
+    lines += ["", "## Datasets", "",
+              "| Run | Dataset manifest |", "|---|---|"]
+    for run in runs:
+        lines.append("| {} | `{}` |".format(run["run"], run["dataset"]))
+    lines += ["", "All manifests are Google Colab Drive paths: every model was trained",
+              "in the cloud, not on local hardware.", ""]
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--markdown", action="store_true", help="emit a markdown table")
+    parser.add_argument("--json", action="store_true", help="emit JSON, curves included")
+    parser.add_argument("--write", action="store_true",
+                        help="write CSV/JSON/markdown into docs/results/")
+    args = parser.parse_args(argv)
+
+    runs = discover()
+    if not runs:
+        print("no runs found under {}".format(RUNS_DIR), file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(runs, indent=2))
+        return 0
+    if args.markdown:
+        print(markdown(runs))
+        return 0
+
+    print_table(runs)
+    print_comparison(runs)
+
+    if args.write:
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        (RESULTS_DIR / "run_comparison.md").write_text(markdown(runs), encoding="utf-8")
+        (RESULTS_DIR / "run_comparison.json").write_text(
+            json.dumps([{k: v for k, v in r.items() if k != "curve"} for r in runs], indent=2),
+            encoding="utf-8")
+        with (RESULTS_DIR / "run_comparison.csv").open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["run", "architecture", "epochs", "batch", "best_epoch",
+                             "precision", "recall", "mAP50", "mAP50_95", "wall_clock_s"])
+            for run in runs:
+                best = run["best"]
+                writer.writerow([run["run"], run["architecture"], run["epochs"], run["batch"],
+                                 best["epoch"], best["precision"], best["recall"],
+                                 best["mAP50"], best["mAP50_95"], run["wall_clock_s"]])
+        print("wrote run_comparison.md / .json / .csv to " + str(RESULTS_DIR))
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

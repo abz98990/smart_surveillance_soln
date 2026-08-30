@@ -14,8 +14,12 @@ Supervisor: Mr Imran Khan.
 
 ## Quick start
 
+Needs **Python 3.9–3.13**. PyTorch has no 3.14 wheel yet, so `pip install` fails
+on 3.14; check with `py -0p` on Windows and pick an older interpreter if the
+default is 3.14.
+
 ```bash
-python -m venv venv && venv\Scripts\activate
+py -3.13 -m venv .venv && .venv\Scripts\activate
 ```
 
 ```bash

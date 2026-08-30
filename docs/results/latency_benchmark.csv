@@ -1,0 +1,5 @@
+stage,mean_ms,median_ms,p95_ms,max_fps,iterations
+person,159.91,131.56,352.26,6.3,40
+weapon,172.57,143.98,297.74,5.8,40
+fire,196.4,133.18,695.91,5.1,40
+END-TO-END,528.91,462.78,1023.62,1.9,40

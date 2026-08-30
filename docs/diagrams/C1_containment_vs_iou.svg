@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="820" viewBox="0 0 1500 820" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+<defs>
+<marker id="open" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M1,1 L11,6 L1,11" fill="none" stroke="#3E4C59" stroke-width="1.6"/></marker>
+<marker id="filled" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse"><path d="M1,1 L11,6 L1,11 Z" fill="#3E4C59"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#FFFFFF"/>
+<text x="750.0" y="34" font-size="22" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">Associating a weapon with a person: containment vs IoU</text>
+<text x="370" y="100" font-size="17" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">The situation</text>
+<rect x="250" y="140" width="240" height="520" rx="0" fill="#EAF2FB" stroke="#3E4C59" stroke-width="3"/>
+<text x="370" y="168" font-size="15" fill="#3E4C59" text-anchor="middle" dominant-baseline="central" font-weight="600">person</text>
+<rect x="330" y="380" width="80" height="44" rx="0" fill="#F7D7D4" stroke="#F9DAD7" stroke-width="3"/>
+<text x="370" y="402" font-size="12" fill="#A03A32" text-anchor="middle" dominant-baseline="central" font-weight="600">handgun</text>
+<polyline points="250,690 490,690" fill="none" stroke="#7B8794" stroke-width="2" stroke-linejoin="round"/>
+<text x="370" y="712" font-size="13" fill="#7B8794" text-anchor="middle" dominant-baseline="central">person box  240 x 520 px</text>
+<polyline points="330,350 410,350" fill="none" stroke="#7B8794" stroke-width="2" stroke-linejoin="round"/>
+<text x="370" y="330" font-size="13" fill="#7B8794" text-anchor="middle" dominant-baseline="central">weapon box  80 x 44 px</text>
+<text x="1010" y="100" font-size="17" fill="#1F2933" text-anchor="middle" dominant-baseline="central" font-weight="600">The two candidate measures</text>
+<rect x="740" y="150" width="540" height="200" rx="0" fill="#FDECEA" stroke="#F9DAD7" stroke-width="2"/>
+<text x="770" y="186" font-size="16" fill="#1F2933" text-anchor="start" dominant-baseline="central" font-weight="600">Intersection over Union</text>
+<text x="770" y="226" font-size="15" fill="#1F2933" text-anchor="start" dominant-baseline="central">area(w ∩ p)  /  area(w ∪ p)</text>
+<text x="770" y="268" font-size="15" fill="#7B8794" text-anchor="start" dominant-baseline="central">=  3,520  /  124,800</text>
+<text x="770" y="308" font-size="22" fill="#A03A32" text-anchor="start" dominant-baseline="central" font-weight="600">=  0.028</text>
+<text x="1250" y="308" font-size="13" fill="#7B8794" text-anchor="end" dominant-baseline="central">fails any sensible threshold</text>
+<rect x="740" y="400" width="540" height="200" rx="0" fill="#E9F4EC" stroke="#3C8A55" stroke-width="2"/>
+<text x="770" y="436" font-size="16" fill="#1F2933" text-anchor="start" dominant-baseline="central" font-weight="600">Containment</text>
+<text x="770" y="476" font-size="15" fill="#1F2933" text-anchor="start" dominant-baseline="central">area(w ∩ p)  /  area(w)</text>
+<text x="770" y="518" font-size="15" fill="#7B8794" text-anchor="start" dominant-baseline="central">=  3,520  /  3,520</text>
+<text x="770" y="558" font-size="22" fill="#2E6B3F" text-anchor="start" dominant-baseline="central" font-weight="600">=  1.00</text>
+<text x="1250" y="558" font-size="13" fill="#7B8794" text-anchor="end" dominant-baseline="central">threshold ships at 0.30</text>
+<rect x="740" y="640" width="540" height="110" rx="0" fill="#FFFDF5" stroke="#7B8794" stroke-width="2"/>
+<text x="1010" y="671.0" font-size="13" fill="#1F2933" text-anchor="middle" dominant-baseline="central">A weapon box is a small fraction of a person box, so union is</text>
+<text x="1010" y="695.0" font-size="13" fill="#1F2933" text-anchor="middle" dominant-baseline="central">dominated by the person and IoU collapses even when the weapon</text>
+<text x="1010" y="719.0" font-size="13" fill="#1F2933" text-anchor="middle" dominant-baseline="central">lies entirely inside. Containment normalises by the weapon alone.</text>
+</svg>
