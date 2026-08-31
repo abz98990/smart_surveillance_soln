@@ -5,7 +5,7 @@ SMART SURVEILLANCE SYSTEM - ARTEFACT SOURCE CODE
 MSc Computer Science Project (7COM1040)
 Ahmed Raza, student 24178662
 Supervisor: Mr Imran Khan
-Generated: 2026-08-30
+Generated: 2026-08-31
 
 This file is the complete source of the developed artefact, submitted as
 a single .txt as the assignment requires. Model weight files (.pt) and
