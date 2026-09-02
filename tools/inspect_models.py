@@ -105,7 +105,7 @@ def describe(path):
 
 def find_checkpoints(root):
     return sorted(
-        p for p in Path(root).rglob("best.pt")
+        p for p in Path(root).rglob("yolo11n_best.pt")
         if "venv" not in p.parts and "runs" not in p.parts
     )
 
@@ -170,7 +170,7 @@ def main(argv=None):
 
     checkpoints = find_checkpoints(args.root)
     if not checkpoints:
-        print("no best.pt checkpoints found under {}".format(args.root),
+        print("no yolo11n_best.pt checkpoints found under {}".format(args.root),
               file=sys.stderr)
         return 1
 

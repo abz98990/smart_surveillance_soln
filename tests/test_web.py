@@ -56,8 +56,8 @@ class WebTestCase(unittest.TestCase):
         self.config = AppConfig(
             cameras=(CameraConfig(id="cam-01", name="Primary USB camera", source=0),),
             detectors=(
-                DetectorConfig(id="weapon", weights="weights_gun/best.pt", conf=0.40),
-                DetectorConfig(id="fire", weights="weights_fire/best.pt", conf=0.50),
+                DetectorConfig(id="weapon", weights="weights_gun/yolo11n_best.pt", conf=0.40),
+                DetectorConfig(id="fire", weights="weights_fire/yolo11n_best.pt", conf=0.50),
             ),
             rules=(
                 AlertRule(event="weapon_detected", severity="critical",

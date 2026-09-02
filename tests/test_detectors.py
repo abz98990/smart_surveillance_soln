@@ -9,7 +9,7 @@ from surveillance.detectors import DetectorBundle, Detection
 class ThresholdTests(unittest.TestCase):
     def setUp(self):
         self.cfg = DetectorConfig(
-            id="fire", weights="weights_fire/best.pt", conf=0.50,
+            id="fire", weights="weights_fire/yolo11n_best.pt", conf=0.50,
             class_conf=(("fire", 0.50), ("smoke", 0.70)),
         )
         self.bundle = DetectorBundle([self.cfg])
@@ -34,7 +34,7 @@ class ThresholdTests(unittest.TestCase):
         self.assertAlmostEqual(DetectorBundle([low])._inference_floor(low), 0.35)
 
     def test_a_detector_without_overrides_is_unaffected(self):
-        plain = DetectorConfig(id="weapon", weights="weights_gun/best.pt", conf=0.4)
+        plain = DetectorConfig(id="weapon", weights="weights_gun/yolo11n_best.pt", conf=0.4)
         bundle = DetectorBundle([plain])
         self.assertAlmostEqual(bundle.threshold_for(plain, "Handgun"), 0.4)
         self.assertAlmostEqual(bundle._inference_floor(plain), 0.4)

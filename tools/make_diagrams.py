@@ -275,7 +275,7 @@ def deployment_diagram():
 
     c.node3d(520, 700, 620, 120, "Model weights", fill=GREY, depth=14,
              label_size=13)
-    c.lines_of_text(830, 775, ["weights_people / weights_gun / weights_fire  (best.pt)"],
+    c.lines_of_text(830, 775, ["weights_people / weights_gun / weights_fire  (yolo11n_best.pt)"],
                     size=12)
 
     # External

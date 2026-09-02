@@ -17,19 +17,19 @@ cameras:
 
 detectors:
   - id: person
-    weights: weights_people/best.pt
+    weights: weights_people/yolo11n_best.pt
     conf: 0.40
     colour: [0, 225, 0]
     enabled: true
 
   - id: weapon
-    weights: weights_gun/best.pt
+    weights: weights_gun/yolo11n_best.pt
     conf: 0.40
     colour: [0, 0, 225]
     enabled: true
 
   - id: fire
-    weights: weights_fire/best.pt
+    weights: weights_fire/yolo11n_best.pt
     conf: 0.50
     colour: [225, 0, 0]
     enabled: true

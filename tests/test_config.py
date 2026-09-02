@@ -29,7 +29,7 @@ class ShippedConfigTests(unittest.TestCase):
 
     def test_detectors_use_the_best_checkpoint_not_the_last(self):
         for detector in self.config.detectors:
-            self.assertTrue(detector.weights.endswith("best.pt"), detector.weights)
+            self.assertTrue(detector.weights.endswith("yolo11n_best.pt"), detector.weights)
 
     def test_at_least_one_camera_is_enabled(self):
         self.assertTrue(self.config.enabled_cameras)

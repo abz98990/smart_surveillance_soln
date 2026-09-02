@@ -63,6 +63,7 @@ FILES = [
         "tools/evaluate.py",
         "tools/inspect_models.py",
         "tools/summarise_runs.py",
+        "tools/tune_threshold.py",
     ]),
 ]
 
